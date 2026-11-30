@@ -1,0 +1,2 @@
+# Install a CPU-only PyTorch build first if GPU support is not needed; see README.
+sentence-transformers>=3,<6
