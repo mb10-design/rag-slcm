@@ -18,28 +18,34 @@ def enqueue(filename, content, node_id):
         if node_id is not None:
             require_node(db, node_id)
         db.execute(
-            "INSERT INTO uploads(id,filename,content,node_id,status) VALUES (?,?,?,?,'queued')",
-            (job_id, filename, content, node_id),
+            "INSERT INTO uploads(id,filename,content,node_id,curriculum_id,status) VALUES (?,?,?,?,?,'queued')",
+            (job_id, filename, content, node_id, node_id),
         )
-    return {'id': job_id, 'filename': filename, 'status': 'queued'}
+    return {'id': job_id, 'filename': filename, 'status': 'queued', 'curriculum_id': node_id}
 
 
 def status(job_id):
     with connect() as db:
         row = db.execute("""
-            SELECT id, filename, status, error, warning, pages, chunks, created_at
+            SELECT id, filename, status, error, warning, pages, chunks, created_at, curriculum_id
             FROM uploads WHERE id=?
         """, (job_id,)).fetchone()
     if row is None:
         raise LookupError('Upload not found')
     return dict(row)
 
-def list_pending():
+def list_uploads(include_errors=False):
     with connect() as db:
+        db.execute('BEGIN')
         rows = db.execute("""
-            SELECT id, filename, status FROM uploads
+            SELECT id, filename, status, curriculum_id FROM uploads
             WHERE status IN ('queued','processing') ORDER BY rowid
         """).fetchall()
+        if include_errors:
+            rows += db.execute("""
+                SELECT id, filename, status, curriculum_id, error FROM uploads
+                WHERE status='error' ORDER BY rowid DESC LIMIT 100
+            """).fetchall()
     return {'uploads': [dict(row) for row in rows]}
 
 

@@ -39,6 +39,7 @@ def init():
         CREATE TABLE IF NOT EXISTS uploads(
             id TEXT PRIMARY KEY, filename TEXT NOT NULL, content BLOB,
             node_id TEXT REFERENCES curriculum(id),
+            curriculum_id TEXT,
             status TEXT NOT NULL CHECK(status IN ('queued','processing','ready','error')),
             error TEXT, warning TEXT, pages INTEGER, chunks INTEGER,
             claim TEXT, lease_until INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -59,6 +60,9 @@ def init():
             id INTEGER PRIMARY KEY, chunk_id TEXT NOT NULL UNIQUE
         );
         ''')
+        if not any(column['name'] == 'curriculum_id' for column in db.execute('PRAGMA table_info(uploads)')):
+            db.execute('ALTER TABLE uploads ADD COLUMN curriculum_id TEXT')
+            db.execute('UPDATE uploads SET curriculum_id=node_id WHERE node_id IS NOT NULL')
         needs_backfill = db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='chunk_search'"
         ).fetchone() is None

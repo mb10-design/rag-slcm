@@ -72,8 +72,8 @@ async def upload(response: Response, files: list[UploadFile] = File(...),
         finally: await file.close()
     return {'documents':results}
 @app.get('/uploads')
-def list_uploads():
-    return uploads.list_pending()
+def list_uploads(include_errors: bool = False):
+    return uploads.list_uploads(include_errors)
 @app.get('/uploads/{upload_id}')
 def upload_status(upload_id: str):
     return uploads.status(upload_id)

@@ -127,11 +127,31 @@ def test_background_upload_status_and_duplicate(client, monkeypatch):
         released.set()
     assert wait_for_upload(client, job['id'])['status'] == 'ready'
     assert client.get('/documents').json()['documents'][0]['id'] == job['id']
-    duplicate = upload(client, 'duplicate.pdf', content, {'background': True})
+    course = client.post('/courses', json={'name': 'Physics'}).json()
+    duplicate = upload(client, 'duplicate.pdf', content, {'background': True, 'curriculum_id': course['id']})
     failed = wait_for_upload(client, duplicate['id'])
     assert failed['status'] == 'error' and 'Duplicate' in failed['error']
+    assert failed['curriculum_id'] == course['id']
+    assert client.get('/uploads').json()['uploads'] == []
+    failed_upload, = client.get('/uploads?include_errors=true').json()['uploads']
+    assert failed_upload['id'] == failed['id']
+    assert failed_upload['error'] == failed['error']
+    assert failed_upload['curriculum_id'] == course['id']
     with storage.connect() as db:
         assert db.execute('SELECT count(*) FROM uploads WHERE content IS NOT NULL').fetchone()[0] == 0
+
+
+def test_upload_scope_is_backfilled_from_an_existing_queue(database):
+    storage.init()
+    with storage.connect() as db:
+        db.execute('ALTER TABLE uploads DROP COLUMN curriculum_id')
+        db.execute("INSERT INTO curriculum(id, kind, name) VALUES ('course', 'course', 'Physics')")
+        db.execute("""
+            INSERT INTO uploads(id, filename, content, node_id, status)
+            VALUES ('upload', 'notes.pdf', ?, 'course', 'queued')
+        """, (pdf('A lecture on thermodynamics.'),))
+    storage.init()
+    assert uploads.status('upload')['curriculum_id'] == 'course'
 
 
 def test_expired_upload_claim_is_recovered_on_restart(database):

@@ -1,6 +1,6 @@
 # RAG-SLCM
 
-A single-user FastAPI app for document ingestion, retrieval, question answering, practice quizzes, question papers, and organizing course materials. The student interface is served at `/`. Interactive API schemas are at `/docs`. The app has no authentication.
+A single-user FastAPI app for document ingestion, retrieval, question answering, practice quizzes, question papers, and organizing course materials. The NotesEra interface is served at `/`. Interactive API schemas are at `/docs`. The app has no authentication.
 
 ## Install and run
 
@@ -25,7 +25,7 @@ The default `LLM_PROVIDER=mock` is deterministic and produces placeholder exerci
 
 Requests and responses use JSON, except for multipart uploads and empty 204 responses. Errors have the form `{"error":{"code":"...","message":"...","details":null}}`. Uploads support PDF, PPTX, and DOCX. The API validates the file type, size, and extractable text. Duplicate detection uses the file SHA-256. The server tries OCR for image-only PDF pages and supported embedded images in DOCX and PPTX. `OCR_LANGUAGE` defaults to `eng`, and `MAX_DOCUMENT_PAGES` defaults to 250 pages, slides, or Word sections.
 
-- `POST /documents?background=true` accepts the multipart field `files`, repeated for multiple documents. HTTP 202 returns individual upload IDs or validation errors. Poll `GET /uploads/{id}` for `queued`, `processing`, `ready`, or `error`. A ready upload ID is also the document ID. `GET /uploads` lists pending jobs. Calling `POST /documents` without the flag waits for indexing and returns an individual result for each file with HTTP 201.
+- `POST /documents?background=true` accepts the multipart field `files`, repeated for multiple documents. HTTP 202 returns individual upload IDs or validation errors. Poll `GET /uploads/{id}` for `queued`, `processing`, `ready`, or `error`. A ready upload ID is also the document ID. `GET /uploads` lists pending jobs. Add `?include_errors=true` to include the 100 most recent failed jobs with their error messages. Calling `POST /documents` without the flag waits for indexing and returns an individual result for each file with HTTP 201.
 - `GET /documents` lists indexed documents. `DELETE /documents/{id}` removes the document, chunks, and search entries.
 - `POST /ask`: question, optional document_ids, and style (`simple`, `detailed`, `exam-oriented`).
 - `POST /quizzes`: topic and/or document_ids, count and difficulty. Quiz responses exclude the answer key.
@@ -84,6 +84,12 @@ If setting these variables in a shell, real environment variables take precedenc
 
 For a CPU-only Python 3.12 Linux installation, use `pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu` before installing `requirements-semantic.txt`.
 
-## Student interface
+## NotesEra interface
 
-The student frontend is served by FastAPI at the root URL. Activate the virtual environment and run `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`, then open `http://127.0.0.1:8000/` on the same computer. It shares the backend origin; no API key is sent to frontend code. The interface shows a mock-mode banner when the backend uses the mock provider. Selecting no documents means all uploaded documents. The interface restores recent chat turns and generated papers after refresh. Submitted quiz attempts persist, while an unfinished quiz is held in the browser. Printing uses the browser print dialog and leaves the answer key hidden. For shared deployments add proper authentication and access controls before exposing the server.
+Activate the virtual environment and run `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`, then open `http://127.0.0.1:8000/` in your browser.
+
+- Create courses, subjects, and units under **Courses**. The **Study scope** selector remembers your choice in this browser and applies it to uploads, chat, quizzes, and papers.
+- Drag files into **My documents** or use the file picker. Search by filename, filter by curriculum, type, or status, and use **Move or assign** to organize ready documents.
+- Open citations in chat to read the source excerpt. If you leave all document checkboxes clear, NotesEra uses all ready documents within the active study scope.
+
+The interface restores recent chat turns and generated papers after refresh. Submitted quiz attempts persist, and the browser holds the current unfinished quiz. Paper printing hides the answer key.

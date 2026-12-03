@@ -1,5 +1,42 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Studyland — RAG-SLCM</title><link rel="stylesheet" href="/static/style.css"></head><body>
-<header class="top"><a class="brand" href="#dashboard"><span class="brand-icon">✦</span><span>studyland<small>YOUR LITTLE LEARNING SPACE</small></span></a><div class="topright"><span class="online">✦ &nbsp; YOUR STUDY DESKTOP</span><span class="heart">♡</span></div></header>
-<div class="layout"><aside class="sidebar"><div class="sidebar-label">YOUR WORKSPACE <span>✧</span></div><nav aria-label="Main navigation"><a href="#dashboard" data-page="dashboard"><span>⌂</span> Dashboard</a><a href="#documents" data-page="documents"><span>▤</span> My documents</a><a href="#chat" data-page="chat"><span>▧</span> Chat with notes</a><a href="#practice" data-page="practice"><span>✎</span> MCQ practice</a><a href="#paper" data-page="paper"><span>▥</span> Question paper</a><a href="#results" data-page="results"><span>♡</span> My results</a></nav><div class="sidebar-note"><div class="tiny-star">✳</div><strong>A little progress<br>every day ♡</strong><p>You've got this!</p></div><div class="sidebar-footer">RAG-SLCM <span>✦</span> STUDY WITH PURPOSE</div></aside>
-<main><div class="main-inner"><div class="page-heading"><div><div class="eyebrow">✦ &nbsp; YOUR STUDY SPACE</div><h1 id="page-title">Welcome back, learner <span>✳</span></h1><p id="page-description">A little space to make big things happen.</p></div><div class="heading-sticker">MADE FOR<br><b>curious minds ♡</b></div></div><div id="provider" class="provider" hidden></div><div id="notice" aria-live="polite"></div><div id="view"></div><footer>MADE FOR CURIOUS MINDS <span>✦</span> ONE PAGE AT A TIME <span>♡</span></footer></div></main></div>
-<script type="module" src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NotesEra</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#dashboard"><span class="brand-icon" aria-hidden="true">✦</span>NotesEra</a>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <nav aria-label="Main navigation">
+        <a href="#dashboard" data-page="dashboard"><span aria-hidden="true">⌂</span> Dashboard</a>
+        <a href="#courses" data-page="courses"><span aria-hidden="true">▦</span> Courses</a>
+        <a href="#documents" data-page="documents"><span aria-hidden="true">▤</span> My documents</a>
+        <a href="#chat" data-page="chat"><span aria-hidden="true">▧</span> Chat with notes</a>
+        <a href="#practice" data-page="practice"><span aria-hidden="true">✎</span> MCQ practice</a>
+        <a href="#paper" data-page="paper"><span aria-hidden="true">▥</span> Question paper</a>
+        <a href="#results" data-page="results"><span aria-hidden="true">♡</span> My results</a>
+      </nav>
+    </aside>
+    <main>
+      <div class="main-inner">
+        <div class="page-heading">
+          <div>
+            <h1 id="page-title"></h1>
+            <p id="page-description"></p>
+          </div>
+        </div>
+        <div id="study-scope" class="no-print" hidden></div>
+        <div id="provider" class="provider" hidden></div>
+        <div id="notice" aria-live="polite"></div>
+        <div id="view"></div>
+      </div>
+    </main>
+  </div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
