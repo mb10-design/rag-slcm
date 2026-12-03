@@ -10,9 +10,11 @@ Requires Python 3.10+ (tested with 3.12). From the repository root:
 python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
+test -e .env || cp .env.example .env
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
+
+The sample configuration supports text-based PDF uploads with the base dependencies. If your existing `.env` enables `sentence-transformers` and you only installed `requirements.txt`, set `EMBEDDING_PROVIDER=hash` and restart the server. For local mock generation, set `LLM_PROVIDER=mock`.
 
 Run `python -m pytest -q` from the same activated environment. Keep the server bound to loopback for local use. Data is stored in `DATA_DIR` (default `./data`) and is ignored by Git. Original PDFs are not retained; extracted text, embeddings, metadata, generated quizzes and attempts are persisted in SQLite.
 
