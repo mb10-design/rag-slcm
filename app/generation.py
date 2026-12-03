@@ -8,8 +8,8 @@ from .storage import connect
 
 class GenerationError(Exception): pass
 
-def sources_for(query, ids):
-    sources = retrieve(query, ids)
+def sources_for(query, req):
+    sources = retrieve(query, req.document_ids, curriculum_id=req.curriculum_id)
     if not sources: raise ValueError('Insufficient relevant material; upload or select relevant documents')
     return sources
 
@@ -19,15 +19,34 @@ def references(ids, sources):
     return [by_id[i] for i in dict.fromkeys(ids)]
 
 def answer(req):
-    sources = retrieve(req.question, req.document_ids)
-    if not sources: return {'answer':'Insufficient relevant material to answer this question.', 'sources':[], 'insufficient_material':True}
-    out = llm.generate('answer',req.model_dump(),sources)
-    if not isinstance(out,dict) or not isinstance(out.get('answer'),str) or not out['answer'].strip(): raise GenerationError('Model returned an invalid answer')
-    return {'answer':out['answer'], 'sources':references(out.get('source_ids'),sources), 'insufficient_material':False}
+    sources = retrieve(req.question, req.document_ids, curriculum_id=req.curriculum_id)
+    if not sources:
+        return {'answer':'Insufficient relevant material to answer this question.', 'sources':[], 'insufficient_material':True}
+
+    def validate(out):
+        if not isinstance(out, dict) or not isinstance(out.get('answer'), str) or not out['answer'].strip():
+            raise GenerationError('Model returned an invalid answer')
+        return {'answer': out['answer'], 'sources': references(out.get('source_ids'), sources),
+                'insufficient_material': False}
+
+    return llm.generate_validated('answer', req.model_dump(), sources, validate)
+
 
 def quiz(req):
-    sources = sources_for(req.topic or 'course lecture study material', req.document_ids)
-    out = llm.generate('quiz',req.model_dump(),sources)
+    sources = sources_for(req.topic or 'course lecture study material', req)
+    questions = llm.generate_validated(
+        'quiz', req.model_dump(), sources, lambda out: validate_quiz(out, req, sources)
+    )
+    quiz_id = str(uuid.uuid4())
+    with connect() as db:
+        db.execute('INSERT INTO quizzes(id,questions) VALUES(?,?)', (quiz_id, json.dumps(questions)))
+    return {'id': quiz_id, 'questions': [
+        {key: value for key, value in question.items() if key not in ('correct_option', 'explanation')}
+        for question in questions
+    ]}
+
+
+def validate_quiz(out, req, sources):
     try:
         raw = out['questions']
         if not isinstance(raw,list) or len(raw)!=req.count: raise ValueError()
@@ -36,13 +55,17 @@ def quiz(req):
         for q in questions:
             q['sources'] = references(q.pop('source_ids'),sources); q['id'] = str(uuid.uuid4())
     except (KeyError, TypeError, ValueError, ValidationError) as e: raise GenerationError('Model returned an invalid or duplicate quiz') from e
-    quiz_id = str(uuid.uuid4())
-    with connect() as db: db.execute('INSERT INTO quizzes(id,questions) VALUES(?,?)',(quiz_id,json.dumps(questions)))
-    return {'id':quiz_id,'questions':[{k:v for k,v in q.items() if k not in ('correct_option','explanation')} for q in questions]}
+    return questions
+
 
 def paper(req):
-    sources = sources_for(' '.join(req.topics) or 'course lecture study material',req.document_ids)
-    out = llm.generate('paper',req.model_dump(),sources)
+    sources = sources_for(' '.join(req.topics) or 'course lecture study material', req)
+    return llm.generate_validated(
+        'paper', req.model_dump(), sources, lambda out: validate_paper(out, req, sources)
+    )
+
+
+def validate_paper(out, req, sources):
     try:
         sections = out['sections']
         if not isinstance(sections,list) or len(sections)!=len(req.sections): raise ValueError()

@@ -1,13 +1,15 @@
 from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
-class Ask(BaseModel):
+class MaterialScope(BaseModel):
+    document_ids: list[str] | None = Field(default=None, max_length=500)
+    curriculum_id: str | None = None
+
+class Ask(MaterialScope):
     question: str = Field(min_length=1, max_length=4000)
-    document_ids: list[str] | None = None
     style: Literal['simple','detailed','exam-oriented'] = 'simple'
 
-class QuizRequest(BaseModel):
-    document_ids: list[str] | None = None
+class QuizRequest(MaterialScope):
     topic: str = Field(default='', max_length=500)
     count: int = Field(default=5, ge=1, le=20)
     difficulty: Literal['easy','medium','hard'] = 'medium'
@@ -15,9 +17,8 @@ class QuizRequest(BaseModel):
 class Answers(BaseModel):
     answers: dict[str, Literal['A','B','C','D']]
 
-class FollowUp(BaseModel):
+class FollowUp(MaterialScope):
     topics: list[str] = Field(min_length=1, max_length=10)
-    document_ids: list[str] | None = None
     count: int = Field(default=5, ge=1, le=20)
     difficulty: Literal['easy','medium','hard'] = 'medium'
 
@@ -27,9 +28,8 @@ class Section(BaseModel):
     count: int = Field(ge=1, le=30)
     marks_per_question: int = Field(ge=1, le=100)
 
-class PaperRequest(BaseModel):
+class PaperRequest(MaterialScope):
     exam_type: Literal['mid-semester','end-semester']
-    document_ids: list[str] | None = None
     topics: list[str] = Field(default_factory=list, max_length=20)
     duration_minutes: int = Field(ge=1, le=600)
     total_marks: int = Field(ge=1, le=1000)
