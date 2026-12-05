@@ -35,5 +35,7 @@ def ingest(filename, content):
     vectors = embed([x[1] for x in pieces]); doc_id = str(uuid.uuid4())
     with connect() as db:
         db.execute('INSERT INTO documents(id,filename,sha256,status,pages) VALUES(?,?,?,?,?)', (doc_id, filename, digest, 'ready', len(pages)))
+        db.executemany('INSERT INTO pages(document_id,page,text) VALUES(?,?,?)', [(doc_id, n, t) for n, t in enumerate(pages, 1) if t])
+        db.execute('INSERT INTO pdf_files(document_id,data) VALUES(?,?)', (doc_id, content))  # kept so Gemini can read figures/equations natively
         db.executemany('INSERT INTO chunks VALUES(?,?,?,?,?,?)', [(str(uuid.uuid4()), doc_id, page, text, json.dumps(vector), identity()) for (page,text),vector in zip(pieces,vectors)])
     return {'id':doc_id, 'filename':filename, 'status':'ready', 'pages':len(pages), 'chunks':len(pieces), 'warning': 'Some pages contain no extractable text and may require OCR' if any(not p for p in pages) else None}

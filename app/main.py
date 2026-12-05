@@ -64,7 +64,7 @@ def quiz(req: QuizRequest): return generation.quiz(req)
 def follow_up(req: FollowUp):
     known={t['topic'] for t in scoring.topics() if t['weak']}
     if not set(req.topics)<=known: raise ValueError('Select topics currently identified as weak')
-    return generation.quiz(QuizRequest(document_ids=req.document_ids,topic=', '.join(req.topics),count=req.count,difficulty=req.difficulty))
+    return generation.quiz(QuizRequest(document_ids=req.document_ids,topic=', '.join(req.topics),count=req.count,difficulty=req.difficulty,focus_topics=req.topics))
 @app.post('/quizzes/{quiz_id}/attempts',status_code=201)
 def attempt(quiz_id: str, req: Answers): return scoring.submit(quiz_id,req.answers)
 @app.get('/attempts')

@@ -1,8 +1,13 @@
 from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
+class HistoryMessage(BaseModel):
+    role: Literal['user','assistant']
+    text: str = Field(max_length=20000)
+
 class Ask(BaseModel):
-    question: str = Field(min_length=1, max_length=4000)
+    question: str = Field(min_length=1, max_length=8000)
+    history: list[HistoryMessage] = Field(default_factory=list, max_length=40)
     document_ids: list[str] | None = None
     style: Literal['simple','detailed','exam-oriented'] = 'simple'
 
@@ -11,6 +16,7 @@ class QuizRequest(BaseModel):
     topic: str = Field(default='', max_length=500)
     count: int = Field(default=5, ge=1, le=20)
     difficulty: Literal['easy','medium','hard'] = 'medium'
+    focus_topics: list[str] | None = None
 
 class Answers(BaseModel):
     answers: dict[str, Literal['A','B','C','D']]

@@ -1,4 +1,4 @@
-import json
+import base64, json
 import httpx
 from .config import settings
 
@@ -17,6 +17,62 @@ def generate(task, payload, sources):
         return json.loads(response.json()['choices'][0]['message']['content'])
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
         raise ProviderError('LLM request failed or returned invalid JSON') from e
+
+def _http_reason(e):
+    """Readable provider error (status + provider message). Never includes the API key."""
+    r = getattr(e, 'response', None)
+    if r is None: return 'could not reach the provider (' + type(e).__name__ + ')'
+    detail = ''
+    try:
+        body = r.json(); body = body[0] if isinstance(body, list) and body else body
+        detail = (body.get('error') or {}).get('message', '') if isinstance(body, dict) else ''
+    except Exception: detail = r.text[:200]
+    hint = {400:' (check LLM_MODEL / request)', 401:' (check LLM_API_KEY)', 403:' (key not allowed for this model/API)', 404:' (check LLM_MODEL name)', 429:' (quota or rate limit reached - wait a minute or use a different model)'}.get(r.status_code, '')
+    return f'HTTP {r.status_code}{hint}: {detail[:300]}'.strip()
+
+def _native_base(c):
+    base = c['llm_base_url']
+    return base[:-len('/openai')] if base.endswith('/openai') else base
+
+def chat_complete(system, turns, pdfs=None, json_mode=False, temperature=None):
+    """Free-form (non-JSON) chat completion. turns: [{'role':'user'|'assistant','text':str}] starting with 'user'.
+    pdfs: [{'label':str,'data':bytes}] attached to the first user turn (Gemini only, read natively incl. figures)."""
+    c = settings()
+    if c['llm_provider'] not in ('openai', 'gemini'): raise ProviderError('Unknown LLM provider')
+    if not c['llm_api_key']: raise ProviderError('LLM_API_KEY is not configured')
+    try:
+        if c['llm_provider'] == 'gemini':
+            contents = []
+            for i, t in enumerate(turns):
+                parts = []
+                if i == 0:
+                    for f in pdfs or []:
+                        parts += [{'text': f['label']}, {'inline_data': {'mime_type': 'application/pdf', 'data': base64.b64encode(f['data']).decode()}}]
+                parts.append({'text': t['text']})
+                contents.append({'role': 'user' if t['role'] == 'user' else 'model', 'parts': parts})
+            body = {'systemInstruction': {'parts': [{'text': system}]}, 'contents': contents,
+                    'generationConfig': {'temperature': 0.4 if temperature is None else temperature, 'maxOutputTokens': c['chat_max_output_tokens']}}
+            if json_mode: body['generationConfig']['responseMimeType'] = 'application/json'
+            r = httpx.post(f"{_native_base(c)}/models/{c['llm_model']}:generateContent", headers={'x-goog-api-key': c['llm_api_key']}, json=body, timeout=c['chat_timeout'])
+            r.raise_for_status(); data = r.json()
+            block = (data.get('promptFeedback') or {}).get('blockReason')
+            if block: raise ProviderError(f'Gemini blocked this request ({block}).')
+            cand = (data.get('candidates') or [{}])[0]
+            text = ''.join(p.get('text', '') for p in (cand.get('content') or {}).get('parts', []) if not p.get('thought')).strip()
+            if not text: raise ProviderError(f"Gemini returned no text (finish reason: {cand.get('finishReason', 'unknown')}).")
+            if cand.get('finishReason') == 'MAX_TOKENS' and json_mode: raise ProviderError('The model ran out of output space while writing the JSON; try fewer questions.')
+            if cand.get('finishReason') == 'MAX_TOKENS': text += '\n\n*(Answer was cut off at the output limit - ask me to continue.)*'
+            return text
+        messages = [{'role': 'system', 'content': system}] + [{'role': t['role'], 'content': t['text']} for t in turns]
+        r = httpx.post(c['llm_base_url'] + '/chat/completions', headers={'Authorization': 'Bearer ' + c['llm_api_key']}, json={'model': c['llm_model'], 'messages': messages, 'temperature': 0.3 if temperature is None else temperature, **({'response_format': {'type': 'json_object'}} if json_mode else {})}, timeout=c['chat_timeout'])
+        r.raise_for_status()
+        text = (r.json()['choices'][0]['message'].get('content') or '').strip()
+        if not text: raise ProviderError('The model returned an empty answer.')
+        return text
+    except ProviderError: raise
+    except httpx.HTTPStatusError as e: raise ProviderError('LLM request failed: ' + _http_reason(e)) from e
+    except httpx.HTTPError as e: raise ProviderError('LLM request failed: ' + _http_reason(e)) from e
+    except (ValueError, KeyError, IndexError, TypeError) as e: raise ProviderError('LLM returned an unreadable response') from e
 
 def mock(task, payload, sources):
     s = sources[0]; topic = payload.get('topic') or (payload.get('topics') or ['General'])[0]

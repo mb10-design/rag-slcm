@@ -18,4 +18,12 @@ def settings():
         'max_upload_bytes': int(os.getenv('MAX_UPLOAD_BYTES', '10485760')),
         'top_k': int(os.getenv('RETRIEVAL_TOP_K', '5')),
         'min_score': float(os.getenv('RETRIEVAL_MIN_SCORE', '0.12')),
+        # Chat ("ChatGPT-style") settings
+        'chat_context_chars': int(os.getenv('CHAT_CONTEXT_CHARS', '400000')),   # whole documents are sent when they fit
+        'chat_max_pages': int(os.getenv('CHAT_MAX_PAGES', '40')),               # pages sent when documents are too big
+        'chat_history_messages': int(os.getenv('CHAT_HISTORY_MESSAGES', '12')),
+        'chat_timeout': float(os.getenv('CHAT_TIMEOUT_SECONDS', '240')),
+        'chat_max_output_tokens': int(os.getenv('CHAT_MAX_OUTPUT_TOKENS', '32768')),
+        'chat_native_pdf': os.getenv('CHAT_NATIVE_PDF', 'true').lower() in ('1', 'true', 'yes'),
+        'native_pdf_max_bytes': int(os.getenv('CHAT_NATIVE_PDF_MAX_BYTES', str(14*1024*1024))),
     }
