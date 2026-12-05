@@ -1,6 +1,8 @@
 # RAG-SLCM backend
 
-A single-user FastAPI backend for local PDF ingestion, retrieval, question answering, practice quizzes, and question papers. Interactive API schemas are at `/docs` (OpenAPI JSON at `/openapi.json`). There is no frontend or authentication.
+**Live app** · [Open NotesEra](https://rag-slcm.onrender.com/)
+
+A single-user FastAPI backend for local PDF ingestion, retrieval, question answering, practice quizzes, and question papers. Interactive API schemas are at `/docs` (OpenAPI JSON at `/openapi.json`). FastAPI serves the NotesEra web interface. The app has no authentication.
 
 ## Install and run
 
