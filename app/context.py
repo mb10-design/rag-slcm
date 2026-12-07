@@ -107,7 +107,7 @@ def build_context(docs, question, history):
 def native_pdfs(docs, mode):
     """Original PDFs for Gemini to read natively (figures, equations); None when not applicable."""
     c = settings()
-    if c['llm_provider'] != 'gemini' or not c['chat_native_pdf'] or mode != 'full': return None
+    if c['llm_provider'] not in ('gemini', 'hybrid') or not c['chat_native_pdf'] or mode != 'full': return None
     blobs = [pdf_bytes(d['id']) for d in docs]
     if not blobs or not all(blobs) or sum(map(len, blobs)) > c['native_pdf_max_bytes']: return None
     return [{'label': f'Document D{i}: "{d["filename"]}" ({len(d["pages"])} pages; page numbers = PDF page numbers)', 'data': b} for i, (d, b) in enumerate(zip(docs, blobs), 1)]

@@ -213,7 +213,7 @@ def chat(req):
 
 
 async def stream_answer(req, client):
-    if settings()['llm_provider'] != 'gemini':
+    if settings()['llm_provider'] not in ('gemini', 'hybrid'):
         result = await run_in_threadpool(answer, req)
         yield 'delta', {'text': result['answer']}
         yield 'done', result
@@ -283,6 +283,8 @@ def paper(req):
             qs=[]
             for raw in section['questions']:
                 q=PaperQuestion.model_validate(raw).model_dump()
+                from .tutor import validate_parts
+                q['parts'] = validate_parts(raw.get('parts', []), spec.parts, 'Mock question')
                 if q['question_type']!=spec.question_type or q['marks']!=spec.marks_per_question or q['question'].strip().casefold() in seen: raise ValueError()
                 seen.add(q['question'].strip().casefold()); difficulties[q['difficulty']]+=1
                 refs=references(q.pop('source_ids'),sources); key=q.pop('answer'); q['sources']=refs

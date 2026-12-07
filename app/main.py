@@ -32,6 +32,21 @@ app=FastAPI(title='RAG-SLCM API',version='1.0.0',lifespan=lifespan)
 
 def error(status, code, message, details=None):
     return JSONResponse(status_code=status, content={'error':{'code':code,'message':message,'details':details}})
+from .limits import Limiter
+limiter = Limiter()
+
+@app.middleware('http')
+async def protect_generation(request, call_next):
+    c = settings()
+    if request.method == 'POST' and request.url.path in ('/ask','/ask/stream','/quizzes','/quizzes/follow-up','/papers','/papers/pattern'):
+        if c['rate_limit'] or c['global_rate_limit']:
+            key = request.client.host if request.client else 'unknown'
+            if not limiter.allow(key, c['rate_limit'], c['global_rate_limit']):
+                response = error(429, 'app_rate_limit', 'Too many generation requests. Please wait a minute.')
+                response.headers['Retry-After'] = '60'
+                return response
+    return await call_next(request)
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     return error(422,'validation_error','Request validation failed', [{'location':list(e['loc']),'message':e['msg']} for e in exc.errors()])
@@ -40,7 +55,9 @@ async def value_error(request, exc): return error(400,'invalid_request',str(exc)
 @app.exception_handler(LookupError)
 async def missing(request, exc): return error(404,'not_found',str(exc))
 @app.exception_handler(ProviderError)
-async def provider_error(request, exc): return error(502,'provider_error',str(exc))
+async def provider_error(request, exc):
+    status = exc.status if settings()['llm_provider'] == 'hybrid' and exc.status in (429,503) else 502
+    return error(status,'provider_error',str(exc))
 @app.exception_handler(generation.GenerationError)
 async def generation_error(request, exc): return error(502,'invalid_model_response',str(exc))
 @app.exception_handler(Exception)
@@ -151,3 +168,14 @@ def frontend():
 @app.get("/api/config")
 def public_config():
     return {"llm_provider": settings()["llm_provider"]}
+
+@app.post('/papers/pattern')
+async def paper_pattern(file: UploadFile = File(...)):
+    from .paper_pattern import extract
+    try:
+        data = await file.read(8 * 1024 * 1024 + 1)
+        if len(data) > 8 * 1024 * 1024:
+            raise ValueError('Reference file must be at most 8 MB')
+        return await run_in_threadpool(extract, data, file.content_type)
+    finally:
+        await file.close()

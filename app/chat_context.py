@@ -293,7 +293,7 @@ def prepare(question, ids, anchors, full_document):
 
 def pdf_attachments(catalogued, visual_pages, *, full=False, page_limit=4):
     c = settings()
-    if c['llm_provider'] != 'gemini' or not c['chat_native_pdf']:
+    if c['llm_provider'] not in ('gemini', 'hybrid') or not c['chat_native_pdf']:
         return []
     db_path = c['data_dir'].resolve()
     remaining_bytes = c['native_pdf_max_bytes']

@@ -329,3 +329,4 @@ main[data-page="chat"] #view {
     overflow: hidden;
   }
 }
+.nested-editor{grid-column:1/-1;padding:8px 0}.part-editor{margin:8px 0 8px 14px;padding:8px;border-left:2px solid #c6b5d8}.part-editor input{width:85px;display:inline-block}.part-editor button{margin:3px}
