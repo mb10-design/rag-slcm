@@ -68,7 +68,7 @@ The server sends prompts, source metadata and selected excerpts to the configure
 
 ## Gemini configuration
 
-Gemini chat uses Google's native `streamGenerateContent` API. The synchronous compatibility route and structured assessments use native `generateContent`. Existing `LLM_BASE_URL` values ending in `/openai/` are accepted for Render deployments. Set these values in your cloud environment settings (or a private local `.env`):
+Gemini chat uses Google's native `streamGenerateContent` API. The synchronous chat compatibility route and quizzes use native `generateContent`. Question papers also read from `streamGenerateContent` and return JSON once the full paper passes validation. Existing `LLM_BASE_URL` values ending in `/openai/` are accepted for Render deployments. Set these values in your cloud environment settings (or a private local `.env`):
 
 ```text
 LLM_PROVIDER=gemini
@@ -89,7 +89,7 @@ For a CPU-only Python 3.12 Linux installation, use `pip install torch==2.7.1+cpu
 
 Ordinary questions use a bounded set of ranked excerpts, with recent conversation turns used as evidence for follow-ups. A page reference selects that original page directly. Gemini can receive a small PDF containing the relevant visual pages for diagrams, scanned pages, tables and equations. To request document-wide coverage, ask for the entire PDF or set `full_document: true` in the API. Full-document native attachments respect `CHAT_NATIVE_PDF_MAX_BYTES`, with extracted text used for other files. Turn off attachments with `CHAT_NATIVE_PDF=false`.
 
-Ranked chat context respects `RETRIEVAL_TOP_K`, `RETRIEVAL_MIN_SCORE`, `CHAT_MAX_PAGES` and `CHAT_CONTEXT_CHARS`. For ordinary questions, chat caps extracted excerpts at 12,000 characters and selected native attachments at four pages. A scan without searchable text can be targeted by its page number. Quiz and paper generation keep their existing coverage behavior. Document and query caches are local to each worker. Each request checks the current document IDs and fingerprints, so uploads change the corpus cache key and deleted materials are excluded. The worker handling a deletion also clears its local cache.
+Ranked chat context respects `RETRIEVAL_TOP_K`, `RETRIEVAL_MIN_SCORE`, `CHAT_MAX_PAGES` and `CHAT_CONTEXT_CHARS`. For ordinary questions, chat caps extracted excerpts at 12,000 characters and selected native attachments at four pages. A scan without searchable text can be targeted by its page number. Quiz generation keeps its existing coverage behavior. Paper generation ranks evidence for the requested topics and samples across the selected documents. Gemini sends the paper as a stream to the server, which returns the validated paper and answer key as JSON. If a section fails validation, a repair request keeps accepted sections and regenerates the affected sections. Document and query caches are local to each worker. Each request checks the current document IDs and fingerprints, so uploads change the corpus cache key and deleted materials are excluded. The worker handling a deletion also clears its local cache.
 
 The `chat_latency` server log records retrieval, context preparation, Gemini time to first visible token, total generation, attempts and outcome. Check streaming through the Render service with `curl -N` after deployment.
 

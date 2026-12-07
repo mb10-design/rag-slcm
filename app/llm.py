@@ -5,9 +5,10 @@ from starlette.concurrency import run_in_threadpool
 from .config import settings
 
 class ProviderError(Exception):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, retry_after=None):
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
     @property
     def rejects_attachment(self):
@@ -24,6 +25,10 @@ def sync_client():
 
 def post(*args, **kwargs):
     return sync_client().post(*args, **kwargs)
+
+
+def stream_post(url, **kwargs):
+    return sync_client().stream('POST', url, **kwargs)
 
 
 def close():
@@ -111,17 +116,83 @@ def _candidate(data):
 TRUNCATED = '\n\n*(Answer was cut off at the output limit - ask me to continue.)*'
 
 
-async def _sse_data(response):
-    lines = []
-    async for line in response.aiter_lines():
+class _SSEBuffer:
+    def __init__(self):
+        self.lines = []
+
+    def flush(self):
+        event = '\n'.join(self.lines) if self.lines else None
+        self.lines.clear()
+        return event
+
+    def read(self, line):
         if not line:
-            if lines:
-                yield '\n'.join(lines)
-                lines.clear()
-        elif line.startswith('data:'):
-            lines.append(line[5:].removeprefix(' '))
-    if lines:
-        yield '\n'.join(lines)
+            return self.flush()
+        if line.startswith('data:'):
+            self.lines.append(line[5:].removeprefix(' '))
+        return None
+
+
+async def _sse_data(response):
+    frames = _SSEBuffer()
+    async for line in response.aiter_lines():
+        if (event := frames.read(line)) is not None:
+            yield event
+    if (event := frames.flush()) is not None:
+        yield event
+
+
+def _structured_parts(response):
+    frames = _SSEBuffer()
+    for line in response.iter_lines():
+        if (event := frames.read(line)) is not None:
+            yield event
+    if (event := frames.flush()) is not None:
+        yield event
+
+
+def _stream_candidate(event):
+    data = json.loads(event)
+    if 'error' in data:
+        raise ProviderError('Gemini reported an error during generation.')
+    return _candidate(data)
+
+
+def paper_complete(system, turns, pdfs=None, *, temperature, complexity):
+    """Read Gemini output as it arrives, then return a complete JSON document for validation."""
+    c = settings()
+    if c['llm_provider'] != 'gemini':
+        return chat_complete(system, turns, pdfs, json_mode=True, temperature=temperature, complexity=complexity)
+    if not c['llm_api_key']:
+        raise ProviderError('LLM_API_KEY is not configured')
+    url = f"{_native_base(c)}/models/{c['llm_model']}:streamGenerateContent"
+    body = gemini_body(c, system, turns, pdfs, True, temperature, complexity)
+    chunks = []
+    reason = None
+    try:
+        with stream_post(url, params={'alt': 'sse'}, json=body,
+                         headers={'x-goog-api-key': c['llm_api_key'], 'Accept': 'text/event-stream'},
+                         timeout=httpx.Timeout(c['chat_timeout'], connect=10)) as response:
+            response.raise_for_status()
+            for event in _structured_parts(response):
+                if event == '[DONE]':
+                    break
+                text, finish = _stream_candidate(event)
+                chunks.append(text)
+                reason = finish or reason
+        if reason == 'MAX_TOKENS':
+            raise ProviderError('Gemini reached its output limit while writing the paper. Try fewer questions.')
+        text = ''.join(chunks).strip()
+        if reason != 'STOP' or not text:
+            raise ProviderError('Gemini ended the stream before returning a complete paper.')
+        return text
+    except httpx.HTTPStatusError as e:
+        raise ProviderError('LLM request failed: ' + _http_reason(e),
+                            e.response.status_code, e.response.headers.get('retry-after')) from e
+    except httpx.HTTPError as e:
+        raise ProviderError('LLM request failed: ' + _http_reason(e)) from e
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+        raise ProviderError('Gemini returned an unreadable stream') from e
 
 
 async def chat_stream(client, system, turns, pdfs=None, complexity=None):
@@ -141,10 +212,7 @@ async def chat_stream(client, system, turns, pdfs=None, complexity=None):
             async for event in _sse_data(response):
                 if event == '[DONE]':
                     break
-                data = json.loads(event)
-                if 'error' in data:
-                    raise ProviderError('Gemini reported an error during generation.')
-                text, finish = _candidate(data)
+                text, finish = _stream_candidate(event)
                 reason = finish or reason
                 if text:
                     first = first or bool(text.strip())
@@ -186,7 +254,9 @@ def chat_complete(system, turns, pdfs=None, json_mode=False, temperature=None, c
         if not text: raise ProviderError('The model returned an empty answer.')
         return text
     except ProviderError: raise
-    except httpx.HTTPStatusError as e: raise ProviderError('LLM request failed: ' + _http_reason(e), e.response.status_code) from e
+    except httpx.HTTPStatusError as e:
+        raise ProviderError('LLM request failed: ' + _http_reason(e),
+                            e.response.status_code, e.response.headers.get('retry-after')) from e
     except httpx.HTTPError as e: raise ProviderError('LLM request failed: ' + _http_reason(e)) from e
     except (ValueError, KeyError, IndexError, TypeError) as e: raise ProviderError('LLM returned an unreadable response') from e
 

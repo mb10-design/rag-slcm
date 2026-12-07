@@ -287,30 +287,37 @@ def prepare(question, ids, anchors, full_document):
     selection = {d.id: set(snippets[d.id]) for d in catalogued if snippets[d.id]}
     docs = [{'id': d.id, 'filename': d.filename, 'pages': snippets[d.id], 'page_count': d.page_count}
             for d in catalogued]
-    pdfs = []
-    if c['llm_provider'] == 'gemini' and c['chat_native_pdf']:
-        remaining_bytes = c['native_pdf_max_bytes']
-        remaining_pages = 4
-        for i, d in enumerate(catalogued, 1):
-            if not d.has_pdf or remaining_bytes <= 0:
-                continue
-            pages = () if full else tuple(sorted(visual_pages[d.id])[:remaining_pages])
-            if not full and not pages:
-                continue
-            try:
-                data = _pdf_slice(db_path, d.id, d.sha256, pages, remaining_bytes)
-            except (RuntimeError, ValueError) as exc:
-                log.warning('Could not prepare selected PDF pages (%s)', type(exc).__name__)
-                continue
-            if not data:
-                continue
-            mapping = (f'Original PDF page numbers in attachment order: {", ".join(map(str, pages))}.'
-                       if pages else 'Attachment page numbers match the original document.')
-            pdfs.append({'label': f'Document D{i}: "{d.filename}". {mapping} Cite original page numbers.',
-                         'data': data, 'doc_id': d.id, 'pages': pages})
-            remaining_bytes -= len(data)
-            remaining_pages -= len(pages)
+    pdfs = pdf_attachments(catalogued, visual_pages, full=full)
     return Material(mode, docs, selection, pdfs, retrieval_ms)
+
+
+def pdf_attachments(catalogued, visual_pages, *, full=False, page_limit=4):
+    c = settings()
+    if c['llm_provider'] != 'gemini' or not c['chat_native_pdf']:
+        return []
+    db_path = c['data_dir'].resolve()
+    remaining_bytes = c['native_pdf_max_bytes']
+    pdfs = []
+    for i, d in enumerate(catalogued, 1):
+        if not d.has_pdf or remaining_bytes <= 0:
+            continue
+        pages = () if full else tuple(sorted(visual_pages.get(d.id, ()))[:page_limit])
+        if not full and not pages:
+            continue
+        try:
+            data = _pdf_slice(db_path, d.id, d.sha256, pages, remaining_bytes)
+        except (RuntimeError, ValueError) as exc:
+            log.warning('Could not prepare selected PDF pages (%s)', type(exc).__name__)
+            continue
+        if not data:
+            continue
+        mapping = (f'Original PDF page numbers in attachment order: {", ".join(map(str, pages))}.'
+                   if pages else 'Attachment page numbers match the original document.')
+        pdfs.append({'label': f'Document D{i}: "{d.filename}". {mapping} Cite original page numbers.',
+                     'data': data, 'doc_id': d.id, 'pages': pages})
+        remaining_bytes -= len(data)
+        page_limit -= len(pages)
+    return pdfs
 
 
 @lru_cache(maxsize=12)

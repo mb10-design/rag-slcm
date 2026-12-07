@@ -1,13 +1,15 @@
 """Tutor-quality quiz and question-paper generation for real LLM providers.
 
-Unlike the strict passage-grounded mock pipeline, the model sees the whole material, writes ORIGINAL questions
-(application, reasoning, new numbers/scenarios) using its own subject knowledge, solves each one before fixing the
-key, explains every wrong option, and is asked to redo anything that is copied from the notes or malformed."""
-import json, re, uuid
+Real providers use study evidence and subject knowledge to write original questions and worked
+answers. Quiz and paper responses are validated before they are sent to the student."""
+import json, logging, re, uuid
 from collections import Counter
-from . import context, llm
+from time import perf_counter, sleep
+from . import context, llm, paper_context
 from .generation import GenerationError, _doc_block, _turns
 from .storage import connect
+
+log = logging.getLogger(__name__)
 
 LEVELS = {
     'easy': 'EASY: check understanding of a single core idea with a small twist (new context or numbers); one short step.',
@@ -37,13 +39,14 @@ Use LaTeX ($...$) for maths."""
 
 PAPER_SYSTEM = COMMON + """
 
-You are setting a {exam} examination paper. Follow the requested sections EXACTLY (order, question_type, number of questions, marks per question) and the difficulty counts EXACTLY when given.
+You are setting a {exam} examination paper. Follow the requested sections EXACTLY (order, question type, number of questions, marks per question) and the specified difficulty counts.
 - mcq: four plausible options A-D, one correct; "answer" is exactly the letter; "explanation" says why.
 - short: a focused question worth its marks that needs a real answer (explain why / compute / compare / derive briefly), never "define X" copied from the notes unless marks are 1-2. "answer" = a model answer with a marking scheme, e.g. "(1) idea ... (1) formula ... (2) working/result".
 - long: a multi-part or multi-step question (a), (b), (c) with marks per part adding up to the total; "answer" = complete worked model answer with marks per step.
 - Match depth to marks and time; keep everything answerable from the syllabus the material covers. Use distinct wording and different topics.
 - "topic": short Title Case label. "difficulty": exactly easy, medium or hard. "options": object A-D for mcq, null otherwise. "source_pages": e.g. ["D1 p.3"] or [].
 Return: {"sections":[{"questions":[{"question":"","question_type":"mcq|short|long","marks":1,"topic":"","difficulty":"easy","options":null,"answer":"","explanation":"","source_pages":[]}]}]}
+Write the marking steps once in "answer". Include an "explanation" when it adds useful detail. A question may omit "question_type" and "marks" when they match its section.
 Use LaTeX ($...$) for maths."""
 
 def _parse_json(text):
@@ -93,27 +96,25 @@ def _history(topics):
     for qs in quizzes.values(): seen += [q['question'] for q in qs.values()]
     return missed[:8], seen[:25]
 
-def _material(docs, mode, selection):
+def _material(docs, selection):
     if not docs: return '(No documents are attached; use the requested topics and your own expert knowledge of the subject.)'
     return "The student's study material:\n\n" + _doc_block(docs, selection, False)
 
 def _run(system, docs, mode, selection, instruction, validate, attempts=3, temperature=0.7):
     """Call the model with the whole material, validate, and ask it to repair its own mistakes."""
     pdfs = context.native_pdfs(docs, mode) if docs else None
-    intro = "The student's documents are attached as PDFs above." if pdfs else _material(docs, mode, selection)
+    intro = "The student's documents are attached as PDFs above." if pdfs else _material(docs, selection)
     turns = _turns(intro, [], instruction)
     for i in range(attempts):
         try: text = llm.chat_complete(system, turns, pdfs, json_mode=True, temperature=temperature)
         except llm.ProviderError as exc:
             if not pdfs or not exc.rejects_attachment: raise
-            pdfs = None; turns = _turns(_material(docs, mode, selection), [], instruction)  # fall back to extracted text
+            pdfs = None; turns = _turns(_material(docs, selection), [], instruction)  # fall back to extracted text
             text = llm.chat_complete(system, turns, None, json_mode=True, temperature=temperature)
         try: return validate(_parse_json(text), i == attempts - 1)
         except GenerationError as e:
             if i == attempts - 1: raise
             turns = turns + [{'role': 'assistant', 'text': text}, {'role': 'user', 'text': f'That output was rejected: {e} Return the complete corrected JSON again, fixing this and keeping everything else valid.'}]
-
-def _topic_query(topics): return ' '.join(topics) or 'main concepts and key problems'
 
 def quiz(req):
     docs = context.load_documents(req.document_ids)
@@ -148,48 +149,191 @@ def quiz(req):
     with connect() as db: db.execute('INSERT INTO quizzes(id,questions) VALUES(?,?)', (quiz_id, json.dumps(questions)))
     return {'id': quiz_id, 'questions': [{k: v for k, v in q.items() if k not in ('correct_option', 'explanation')} for q in questions]}
 
-def paper(req):
-    docs = context.load_documents(req.document_ids)
-    if not docs and not req.topics: raise ValueError('Upload a document or enter topics for the paper')
-    query = _topic_query(req.topics)
-    mode, selection = context.build_context(docs, query, []) if docs else ('general', {})
-    check = Copycheck(docs) if docs else None
-    spec = '\n'.join(f'- Section "{s.title}": {s.count} x {s.question_type} question(s), {s.marks_per_question} mark(s) each' for s in req.sections)
-    instruction = f"Set a {req.exam_type} paper ({req.duration_minutes} minutes, {req.total_marks} marks).\nSections, in this order:\n{spec}"
-    if req.topics: instruction += f"\nTopics to cover: {', '.join(req.topics)}."
-    if req.difficulty_distribution: instruction += "\nDifficulty counts across the whole paper (exact): " + ', '.join(f'{k}={v}' for k, v in req.difficulty_distribution.items())
+def _section_difficulties(req):
+    allocations = [Counter() for _ in req.sections]
+    if req.difficulty_distribution is None:
+        return allocations
+    types = {'mcq': 0, 'short': 1, 'long': 2}
+    ordered = sorted(enumerate(req.sections), key=lambda pair: (
+        types[pair[1].question_type], pair[1].marks_per_question, pair[0]))
+    slots = [index for index, section in ordered for _ in range(section.count)]
+    quota = [level for level in LEVELS for _ in range(req.difficulty_distribution.get(level, 0))]
+    for index, level in zip(slots, quota):
+        allocations[index][level] += 1
+    return allocations
 
-    def validate(out, last):
-        sections = out.get('sections') if isinstance(out, dict) else None
-        if not isinstance(sections, list) or len(sections) != len(req.sections): raise GenerationError(f'Expected exactly {len(req.sections)} sections.')
-        result, answers, seen, difficulties = [], [], set(), Counter()
-        for si, (section, spec_s) in enumerate(zip(sections, req.sections), 1):
-            raw = section.get('questions') if isinstance(section, dict) else None
-            if not isinstance(raw, list) or len(raw) != spec_s.count: raise GenerationError(f'Section {si} must have exactly {spec_s.count} questions.')
-            qs = []
-            for qi, q in enumerate(raw, 1):
-                where = f'Section {si} question {qi}'
+
+def _paper_spec(req, quotas, indexes):
+    lines = []
+    for index in indexes:
+        section = req.sections[index]
+        line = f'- Section {index + 1} "{section.title}": {section.count} x {section.question_type}, {section.marks_per_question} marks each.'
+        if quotas[index]:
+            counts = ', '.join(f'{level}={count}' for level, count in quotas[index].items())
+            line += f' Difficulty counts: {counts}.'
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def _paper_sections(text, count):
+    parsed = _parse_json(text)
+    sections = parsed.get('sections') if isinstance(parsed, dict) else None
+    if not isinstance(sections, list) or len(sections) != count:
+        raise GenerationError(f'Expected exactly {count} sections in the requested order.')
+    return sections
+
+
+def _validate_section(raw, spec, index, quota, docs, copycheck, check_originality):
+    questions = raw.get('questions') if isinstance(raw, dict) else None
+    if not isinstance(questions, list) or len(questions) != spec.count:
+        raise GenerationError(f'Section {index + 1} must have exactly {spec.count} questions.')
+    public, answers, difficulties = [], [], Counter()
+    for number, question in enumerate(questions, 1):
+        where = f'Section {index + 1} question {number}'
+        try:
+            stem = question['question'].strip()
+            kind = question.get('question_type', spec.question_type)
+            marks = int(question.get('marks', spec.marks_per_question))
+            difficulty = question['difficulty']
+            answer = question['answer'].strip()
+            topic = question['topic'].strip()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise GenerationError(f'{where} is malformed.') from None
+        if kind != spec.question_type or marks != spec.marks_per_question:
+            raise GenerationError(f'{where} must be type {spec.question_type} worth {spec.marks_per_question} marks.')
+        if not isinstance(difficulty, str) or difficulty not in LEVELS or not all((stem, answer, topic)):
+            raise GenerationError(f'{where} needs a question, answer, topic and valid difficulty.')
+        options = None
+        if kind == 'mcq':
+            options = question.get('options')
+            answer = answer.upper()
+            if (not isinstance(options, dict) or set(options) != set('ABCD')
+                    or any(not isinstance(v, str) or not v.strip() for v in options.values())
+                    or len({v.strip().casefold() for v in options.values()}) != 4
+                    or answer not in tuple('ABCD')):
+                raise GenerationError(f'{where} needs four distinct options and an A-D answer.')
+            options = {letter: options[letter].strip() for letter in 'ABCD'}
+        if check_originality and copycheck.copied(stem):
+            raise GenerationError(f'{where} is copied verbatim from the notes; write an original question.')
+        difficulties[difficulty] += 1
+        question_id = str(uuid.uuid4())
+        refs = _sources(question.get('source_pages'), docs)
+        public.append({'question': stem, 'question_type': kind, 'marks': marks, 'topic': topic,
+                       'difficulty': difficulty, 'options': options, 'sources': refs, 'id': question_id})
+        answers.append({'question_id': question_id, 'answer': answer,
+                        'explanation': str(question.get('explanation') or '').strip(), 'sources': refs})
+    if quota and difficulties != quota:
+        raise GenerationError(f'Section {index + 1} needs difficulty counts {dict(quota)} but got {dict(difficulties)}.')
+    return {'title': spec.title, 'questions': public}, answers
+
+
+def _unavailable_delay(exc):
+    if exc.status != 503:
+        return None
+    if exc.retry_after is None:
+        return .5
+    # An HTTP-date or long delay is a reason to return the error to the caller.
+    if exc.retry_after.isdecimal() and len(exc.retry_after) < 4 and int(exc.retry_after) <= 2:
+        return max(.5, int(exc.retry_after))
+    return None
+
+
+def paper(req):
+    started = perf_counter()
+    docs, pdfs = paper_context.prepare(req)
+    if not any(d['pages'] for d in docs) and not any(topic.strip() for topic in req.topics):
+        raise ValueError('Upload a document with readable material or enter topics for the paper')
+    text_docs = [{**doc, 'pages': {p: t for p, t in doc['pages'].items() if t}} for doc in docs]
+    all_pages = {d['id']: set(d['pages']) for d in text_docs}
+    attached = {f['doc_id']: set(f['pages']) for f in pdfs}
+    text_without_attachments = {doc_id: pages - attached.get(doc_id, set()) for doc_id, pages in all_pages.items()}
+    text_intro = _material(text_docs, all_pages)
+    native_intro = ('Use the attached original PDF pages and the following extracted evidence. '
+                    'Cite the original page numbers.\n\n' + _doc_block(text_docs, text_without_attachments, False))
+    copycheck = Copycheck(text_docs)
+    quotas = _section_difficulties(req)
+    requested = list(range(len(req.sections)))
+    completed = {}
+    feedback = ''
+    system = PAPER_SYSTEM.replace('{exam}', req.exam_type)
+    scope = f'Set a {req.exam_type} paper ({req.duration_minutes} minutes, {req.total_marks} marks).'
+    if req.topics:
+        scope += f" Topics to cover across the paper: {', '.join(req.topics)}."
+    scope += ' Spread questions across the supplied material and only cite pages provided.'
+    complexity = 'complex' if (any(section.question_type == 'long' for section in req.sections)
+                               or (req.difficulty_distribution or {}).get('hard')) else 'medium'
+    prep_ms = (perf_counter() - started) * 1000
+    provider_ms = 0.0
+    calls = 0
+    retried_unavailable = False
+
+    def generate(prompt):
+        nonlocal pdfs, calls, provider_ms, retried_unavailable
+        while True:
+            call_started = perf_counter()
+            calls += 1
+            try:
+                return llm.paper_complete(system, _turns(native_intro if pdfs else text_intro, [], prompt),
+                                          pdfs or None, temperature=.5, complexity=complexity)
+            except llm.ProviderError as exc:
+                if pdfs and exc.rejects_attachment and any(all_pages.values()):
+                    pdfs = []
+                    continue
+                # Replay only an explicit, quick rejection and respect longer wait times from Gemini.
+                delay = _unavailable_delay(exc)
+                if retried_unavailable or delay is None or perf_counter() - call_started > 3:
+                    raise
+                retried_unavailable = True
+                sleep(delay)
+            finally:
+                provider_ms += (perf_counter() - call_started) * 1000
+
+    outcome = 'error'
+    try:
+        for attempt in range(3):
+            prompt = scope + '\nReturn only the following sections, in this order:\n' + _paper_spec(req, quotas, requested)
+            if feedback:
+                prompt += '\nCorrect these problems in the replacement sections: ' + feedback
+            retained_stems = [q['question'] for section, _ in completed.values() for q in section['questions']]
+            if retained_stems:
+                prompt += '\nUse different problems from these accepted questions:\n' + json.dumps(retained_stems, ensure_ascii=False)
+            text = generate(prompt)
+            try:
+                replacements = _paper_sections(text, len(requested))
+            except GenerationError as exc:
+                feedback = str(exc)
+                continue
+
+            remaining, errors = [], []
+            seen = {stem.casefold() for stem in retained_stems}
+            for index, raw in zip(requested, replacements):
                 try:
-                    stem = q['question'].strip(); qtype = q['question_type']; marks = int(q['marks']); diff = q['difficulty']; ans = str(q['answer']).strip(); topic = str(q['topic']).strip()
-                except (KeyError, TypeError, ValueError, AttributeError): raise GenerationError(f'{where} is malformed.')
-                if qtype != spec_s.question_type or marks != spec_s.marks_per_question: raise GenerationError(f'{where} must be type {spec_s.question_type} worth {spec_s.marks_per_question} marks.')
-                if diff not in ('easy', 'medium', 'hard') or not stem or not ans or not topic: raise GenerationError(f'{where} needs question, answer, topic and difficulty easy/medium/hard.')
-                opts = q.get('options')
-                if qtype == 'mcq':
-                    ans = ans.upper()[:1]
-                    if not isinstance(opts, dict) or set(opts) != set('ABCD') or any(not str(v).strip() for v in opts.values()) or ans not in 'ABCD' or not ans: raise GenerationError(f'{where} needs four options A-D and an A-D answer.')
-                    opts = {k: str(opts[k]).strip() for k in 'ABCD'}
-                else: opts = None
-                key = stem.casefold()
-                if key in seen: raise GenerationError(f'{where} duplicates another question.')
-                if check and check.copied(stem) and not last: raise GenerationError(f'{where} is copied verbatim from the notes; write an original question.')
-                seen.add(key); difficulties[diff] += 1
-                qid = str(uuid.uuid4()); refs = _sources(q.get('source_pages'), docs)
-                answers.append({'question_id': qid, 'answer': ans, 'explanation': str(q.get('explanation') or '').strip(), 'sources': refs})
-                qs.append({'question': stem, 'question_type': qtype, 'marks': marks, 'topic': topic, 'difficulty': diff, 'options': opts, 'sources': refs, 'id': qid})
-            result.append({'title': spec_s.title, 'questions': qs})
-        if req.difficulty_distribution is not None and any(difficulties[k] != req.difficulty_distribution.get(k, 0) for k in ('easy', 'medium', 'hard')):
-            raise GenerationError(f'Difficulty counts must be exactly {dict(req.difficulty_distribution)}, but got {dict(difficulties)}.')
-        return result, answers
-    result, answers = _run(PAPER_SYSTEM.replace('{exam}', req.exam_type), docs, mode, selection, instruction, validate)
-    return {'exam_type': req.exam_type, 'duration_minutes': req.duration_minutes, 'total_marks': req.total_marks, 'sections': result, 'topics_covered': sorted({q['topic'] for s in result for q in s['questions']}), 'answer_key': {'label': 'AI-generated; subject to review', 'answers': answers}}
+                    section, answers = _validate_section(raw, req.sections[index], index, quotas[index],
+                                                        docs if pdfs else text_docs, copycheck, attempt < 2)
+                    stems = [q['question'].casefold() for q in section['questions']]
+                    if len(set(stems)) != len(stems) or any(stem in seen for stem in stems):
+                        raise GenerationError(f'Section {index + 1} contains a duplicate question.')
+                except GenerationError as exc:
+                    remaining.append(index)
+                    errors.append(str(exc))
+                else:
+                    seen.update(stems)
+                    completed[index] = section, answers
+            if not remaining:
+                break
+            requested, feedback = remaining, ' '.join(errors)
+        else:
+            raise GenerationError(feedback)
+
+        sections, keys = zip(*(completed[i] for i in range(len(req.sections))))
+        outcome = 'success'
+        return {'exam_type': req.exam_type, 'duration_minutes': req.duration_minutes, 'total_marks': req.total_marks,
+                'sections': list(sections), 'topics_covered': sorted({q['topic'] for s in sections for q in s['questions']}),
+                'answer_key': {'label': 'AI-generated; subject to review', 'answers': [a for group in keys for a in group]}}
+    except (llm.ProviderError, GenerationError) as exc:
+        log.warning('Question paper failed (%s): %s', type(exc).__name__, exc)
+        raise
+    finally:
+        log.info('paper_latency outcome=%s calls=%d questions=%d pages=%d context_ms=%.2f provider_ms=%.2f total_ms=%.2f',
+                 outcome, calls, sum(s.count for s in req.sections), sum(len(d['pages']) for d in docs),
+                 prep_ms, provider_ms, (perf_counter() - started) * 1000)
