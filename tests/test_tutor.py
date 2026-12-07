@@ -30,7 +30,7 @@ def fake(calls, replies):
 def test_quiz_is_original_with_repair_and_hidden_key(client, monkeypatch):
     d = upload(client); calls = []
     copied = mcq(NOTES[:70] + ' which of these is stated?')
-    monkeypatch.setattr(llm.httpx, 'post', fake(calls, [reply({'questions': [copied, mcq('Why do leaves look green?')]}), reply({'questions': [mcq('A plant is kept in green light only. What happens to its sugar production?'), mcq('Why do leaves look green?')]})]))
+    monkeypatch.setattr(llm, 'post', fake(calls, [reply({'questions': [copied, mcq('Why do leaves look green?')]}), reply({'questions': [mcq('A plant is kept in green light only. What happens to its sugar production?'), mcq('Why do leaves look green?')]})]))
     r = client.post('/quizzes', json={'topic': 'photosynthesis', 'document_ids': [d['id']], 'count': 2, 'difficulty': 'hard'})
     assert r.status_code == 201 and len(calls) == 2
     assert 'copied verbatim' in json.dumps(calls[1]['contents'][-1])
@@ -41,7 +41,7 @@ def test_quiz_is_original_with_repair_and_hidden_key(client, monkeypatch):
     assert attempt['score'] == 2 and attempt['feedback'][0]['explanation'] == 'because'
 
 def test_quiz_from_topic_without_documents_and_error(client, monkeypatch):
-    calls = []; monkeypatch.setattr(llm.httpx, 'post', fake(calls, [reply({'questions': [mcq('What is 2+2?')]})]))
+    calls = []; monkeypatch.setattr(llm, 'post', fake(calls, [reply({'questions': [mcq('What is 2+2?')]})]))
     assert client.post('/quizzes', json={'topic': 'arithmetic', 'count': 1}).status_code == 201
     assert client.post('/quizzes', json={'count': 1}).status_code == 400
 
@@ -51,7 +51,7 @@ def test_paper_repairs_difficulty_and_returns_model_answers(client, monkeypatch)
     mc = q('Which pigment absorbs red light best?', 'mcq', 1, 'easy', options={'A': 'a', 'B': 'b', 'C': 'c', 'D': 'd'}, answer='C', explanation='chlorophyll')
     bad = {'sections': [{'questions': [mc]}, {'questions': [q('Explain why night-time stops glucose production in leaves.', 'short', 3, 'easy')]}]}
     good = {'sections': [{'questions': [mc]}, {'questions': [q('Explain why night-time stops glucose production in leaves.', 'short', 3, 'hard')]}]}
-    monkeypatch.setattr(llm.httpx, 'post', fake(calls, [reply(bad), reply(good)]))
+    monkeypatch.setattr(llm, 'post', fake(calls, [reply(bad), reply(good)]))
     r = client.post('/papers', json={'exam_type': 'mid-semester', 'document_ids': [d['id']], 'topics': ['energy'], 'duration_minutes': 30, 'total_marks': 4, 'difficulty_distribution': {'easy': 1, 'hard': 1}, 'sections': [{'title': 'A', 'question_type': 'mcq', 'count': 1, 'marks_per_question': 1}, {'title': 'B', 'question_type': 'short', 'count': 1, 'marks_per_question': 3}]})
     assert r.status_code == 200 and len(calls) == 2
     keys = r.json()['answer_key']['answers']

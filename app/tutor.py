@@ -104,8 +104,8 @@ def _run(system, docs, mode, selection, instruction, validate, attempts=3, tempe
     turns = _turns(intro, [], instruction)
     for i in range(attempts):
         try: text = llm.chat_complete(system, turns, pdfs, json_mode=True, temperature=temperature)
-        except llm.ProviderError:
-            if not pdfs: raise
+        except llm.ProviderError as exc:
+            if not pdfs or not exc.rejects_attachment: raise
             pdfs = None; turns = _turns(_material(docs, mode, selection), [], instruction)  # fall back to extracted text
             text = llm.chat_complete(system, turns, None, json_mode=True, temperature=temperature)
         try: return validate(_parse_json(text), i == attempts - 1)

@@ -41,21 +41,33 @@ def mentioned_pages(text):
         if a <= b and b - a <= 25: found.update(range(a, b + 1))
     return found
 
+def bm25_scores(corpus, query_weights):
+    """Score pre-tokenized chunks or pages using distinct weighted query terms."""
+    count = len(corpus)
+    if not count or not query_weights:
+        return {}
+    avg = sum(length for _, _, length in corpus) / count or 1
+    df = Counter(term for _, terms, _ in corpus for term in query_weights.keys() & terms.keys())
+    weights = {term: weight * math.log(1 + (count - df[term] + .5) / (df[term] + .5))
+               for term, weight in query_weights.items() if df[term]}
+    scores = {}
+    for key, terms, length in corpus:
+        norm = 1.2 * (.25 + .75 * length / avg)
+        score = sum(weight * terms[term] * 2.2 / (terms[term] + norm)
+                    for term, weight in weights.items() if term in terms)
+        if score:
+            scores[key] = score
+    return scores
+
+
 def select_pages(docs, query, max_pages, char_budget):
     """Hybrid (BM25 + embedding, rank-fused) page ranking. Returns {doc_id: set(pages)}."""
     keys = [(d['id'], n) for d in docs for n in d['pages']]
     texts = {(d['id'], n): t for d in docs for n, t in d['pages'].items()}
-    q = tokens(query); chosen = []
-    # BM25 over pages
-    docs_tokens = {k: Counter(tokens(texts[k])) for k in keys}
-    N = len(keys) or 1; avg = sum(sum(c.values()) for c in docs_tokens.values()) / N or 1
-    df = Counter(w for c in docs_tokens.values() for w in c)
-    bm = {}
-    for k, c in docs_tokens.items():
-        length = sum(c.values()); score = 0.0
-        for w in set(q):
-            if w in c: score += math.log(1 + (N - df[w] + .5) / (df[w] + .5)) * c[w] * 2.2 / (c[w] + 1.2 * (.25 + .75 * length / avg))
-        bm[k] = score
+    chosen = []
+    counts = {key: Counter(tokens(texts[key])) for key in keys}
+    bm = bm25_scores([(key, terms, sum(terms.values())) for key, terms in counts.items()],
+                     dict.fromkeys(tokens(query), 1))
     # embeddings: best chunk per page
     emb = {}
     try:
@@ -68,7 +80,7 @@ def select_pages(docs, query, max_pages, char_budget):
                 k = (r['document_id'], r['page']); emb[k] = max(emb.get(k, -1), s)
     except Exception: emb = {}
     fused = Counter()
-    for ranking in (sorted(bm, key=bm.get, reverse=True) if any(bm.values()) else [], sorted(emb, key=emb.get, reverse=True)):
+    for ranking in (sorted(bm, key=bm.get, reverse=True), sorted(emb, key=emb.get, reverse=True)):
         for i, k in enumerate(ranking): fused[k] += 1 / (60 + i)
     used = 0
     for k, _ in fused.most_common():

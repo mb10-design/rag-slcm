@@ -19,10 +19,10 @@ def test_gemini_openai_compatible_request(monkeypatch, task, result):
         assert json['model'] == 'gemini-2.5-flash'
         assert json['response_format'] == {'type':'json_object'}
         return httpx.Response(200, json={'choices':[{'message':{'content':__import__('json').dumps(result)}}]}, request=httpx.Request('POST',url))
-    monkeypatch.setattr(llm.httpx,'post',post)
+    monkeypatch.setattr(llm,'post',post)
     assert llm.generate(task, {'topic':'test'}, [{'id':'chunk','excerpt':'test'}]) == result
 
 def test_gemini_invalid_output(monkeypatch):
     monkeypatch.setenv('LLM_PROVIDER','gemini'); monkeypatch.setenv('LLM_API_KEY','test-key')
-    monkeypatch.setattr(llm.httpx,'post',lambda url, **kw: httpx.Response(200,json={'choices':[{'message':{'content':'bad json'}}]},request=httpx.Request('POST',url)))
+    monkeypatch.setattr(llm,'post',lambda url, **kw: httpx.Response(200,json={'choices':[{'message':{'content':'bad json'}}]},request=httpx.Request('POST',url)))
     with pytest.raises(llm.ProviderError): llm.generate('answer',{},[])

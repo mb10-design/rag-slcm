@@ -7,6 +7,7 @@ class HistoryMessage(BaseModel):
 
 class Ask(BaseModel):
     question: str = Field(min_length=1, max_length=8000)
+    full_document: bool = False
     history: list[HistoryMessage] = Field(default_factory=list, max_length=40)
     document_ids: list[str] | None = None
     style: Literal['simple','detailed','exam-oriented'] = 'simple'

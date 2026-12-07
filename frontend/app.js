@@ -14,7 +14,7 @@ function savedChatStyle() {
   return 'simple';
 }
 
-const state={chatStyle:savedChatStyle(),docs:[],selected:new Set(),messages:[],quiz:null,answers:{},feedback:null,paper:null,attempts:[],topics:[],weak:[],provider:null};
+const state={chatStyle:savedChatStyle(),docs:[],selected:new Set(),messages:[],chatPending:false,quiz:null,answers:{},feedback:null,paper:null,attempts:[],topics:[],weak:[],provider:null};
 const $=s=>document.querySelector(s), view=$('#view'), notice=$('#notice');
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const api=async(path,opts={})=>{let r;try{r=await fetch(path,opts)}catch{throw Error('Could not reach the backend. Check that the server is running.')}let data;try{data=await r.json()}catch{throw Error('The server returned an unreadable response.')}if(!r.ok)throw Error(data.error?.message+(data.error?.details?.length?': '+data.error.details.map(x=>x.message).join('; '):'')||'Request failed');return data};
@@ -54,10 +54,10 @@ function chat() {
   const options = Object.entries(chatStyles).map(([style, label]) =>
     `<option value="${style}"${state.chatStyle === style ? ' selected' : ''}>${esc(label)}</option>`
   ).join('');
-  const messages = state.messages.map(message => `
+  const messages = state.messages.map((message, index) => `
     <div class="bubble ${message.role === 'user' ? 'user' : ''}">
       <div class="who">${message.role === 'user' ? 'YOU' : '✦ STUDY ASSISTANT'}</div>
-      ${message.role === 'user' ? `<div class="message-text">${esc(message.text)}</div>` : `<div class="md">${md(message.text)}</div>`}
+      ${message.role === 'user' ? `<div class="message-text">${esc(message.text)}</div>` : `<div class="md" data-chat-message="${index}">${md(message.text || (message.pending ? "Reading your notes and thinking…" : ""))}</div>${message.error ? `<div class="hint" role="status">${esc(message.error)}</div>` : ""}`}
       ${sources(message.sources)}
     </div>
   `).join('');
@@ -76,7 +76,7 @@ function chat() {
     <form id="chat-form" class="composer">
       <label class="sr-only" for="question">Your question</label>
       <input id="question" type="text" maxlength="4000" placeholder="Ask anything about your notes..." required>
-      <button class="btn" type="submit">Send →</button>
+      <button class="btn" type="submit"${state.chatPending ? " disabled" : ""}>Send →</button>
     </form>
   </section>`;
 }
@@ -246,6 +246,106 @@ function render() {
   const log = $('#chat-log');
   if (log) log.scrollTop = log.scrollHeight;
 }
+async function* readChatEvents(reader) {
+  const decoder = new TextDecoder();
+  let pending = '';
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      pending += decoder.decode(value, {stream: !done});
+      let separator;
+      while ((separator = /\r?\n\r?\n/.exec(pending))) {
+        const frame = pending.slice(0, separator.index);
+        pending = pending.slice(separator.index + separator[0].length);
+        const lines = frame.split(/\r?\n/);
+        const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+        const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart());
+        if (event && data.length) yield {event, data: JSON.parse(data.join('\n'))};
+      }
+      if (done) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function submitChat() {
+  if (state.chatPending) return;
+  const question = $('#question').value.trim();
+  if (!question) throw Error('Please enter a question.');
+  const history = state.messages
+    .filter(message => !message.error)
+    .slice(-12)
+    .map(({role, text}) => ({role, text: text.length <= 20000 ? text : text.slice(0, 14000) + '\n[…]\n' + text.slice(-5990)}));
+  const payload = {question, history, document_ids: ids(), style: state.chatStyle};
+  const reply = {role: 'assistant', text: '', pending: true};
+  state.chatPending = true;
+  state.messages.push({role: 'user', text: question}, reply);
+  const index = state.messages.length - 1;
+  render();
+  $('#question')?.focus();
+
+  let finished = false;
+  let repaint;
+  function paint() {
+    repaint = undefined;
+    const node = view.querySelector(`[data-chat-message="${index}"]`);
+    const log = $('#chat-log');
+    if (!node || !log) return;
+    const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 80;
+    node.innerHTML = md(reply.text);
+    if (follow) log.scrollTop = log.scrollHeight;
+  }
+
+  try {
+    const response = await fetch('/ask/stream', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'Accept': 'text/event-stream'},
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw Error(data.error?.message || 'Could not start the answer.');
+    }
+    if (!response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) {
+      throw Error('The server returned an unreadable response.');
+    }
+    for await (const {event, data} of readChatEvents(response.body.getReader())) {
+      if (event === 'delta') {
+        reply.text += data.text;
+        if (repaint === undefined) repaint = setTimeout(paint, reply.text === data.text ? 0 : 100);
+      } else if (event === 'done') {
+        reply.text = data.answer;
+        reply.sources = data.sources;
+        finished = true;
+        break;
+      } else if (event === 'error') {
+        throw Error(data.message);
+      }
+    }
+    if (!finished) throw Error('The connection closed before the answer finished.');
+  } catch (err) {
+    reply.error = err.message || 'Could not reach the backend.';
+  } finally {
+    clearTimeout(repaint);
+    reply.pending = false;
+    state.chatPending = false;
+    if (activePage() === 'chat') {
+      const input = $('#question');
+      const draft = input?.value || '';
+      const focused = document.activeElement === input;
+      const log = $('#chat-log');
+      const previousScroll = log?.scrollTop;
+      const follow = !log || log.scrollHeight - log.clientHeight - log.scrollTop < 80;
+      render();
+      $('#question').value = draft;
+      if (focused) $('#question').focus();
+      if (!follow) $('#chat-log').scrollTop = previousScroll;
+    }
+  }
+}
+
 function busy(form,on){form.querySelectorAll('button[type=submit]').forEach(b=>{if(on){b.dataset.label=b.textContent;b.textContent='Working...';b.disabled=true}else{b.textContent=b.dataset.label;b.disabled=false}})}
 window.addEventListener('hashchange',()=>{clear();render()});
 view.addEventListener('change', e => {
@@ -272,9 +372,13 @@ view.addEventListener('change', e => {
 });
 view.addEventListener('input',e=>{if(e.target.dataset.section!==undefined){let t=e.target;sections[+t.dataset.section][t.dataset.key]=t.type==='number'?Number(t.value):t.value;marksSummary()}if(e.target.id==='marks')marksSummary()});
 view.addEventListener('click',async e=>{let b=e.target.closest('button');if(!b)return;clear();if(b.dataset.delete){let d=state.docs.find(x=>x.id===b.dataset.delete);if(!confirm(`Delete ${d.filename} and its indexed content?`))return;try{await api('/documents/'+encodeURIComponent(d.id),{method:'DELETE'});await refreshDocs();render();flash('Document deleted.',true)}catch(err){flash(err.message)}}if(b.id==='new-quiz'){state.quiz=null;state.feedback=null;state.answers={};render()}if(b.id==='add-section'){if(sections.length>=10){flash('You can add up to 10 sections.');return}sections.push({title:`Section ${String.fromCharCode(65+sections.length)}`,question_type:'short',count:1,marks_per_question:5});renderSections()}if(b.dataset.remove!==undefined){sections.splice(+b.dataset.remove,1);renderSections()}if(b.id==='print-paper')window.print()});
-view.addEventListener('submit',async e=>{e.preventDefault();let f=e.target;clear();busy(f,true);try{
+view.addEventListener('submit',async e=>{e.preventDefault();let f=e.target;clear();
+if (f.id === 'chat-form') {
+  try { await submitChat(); } catch (err) { flash(err.message); }
+  return;
+}
+busy(f,true);try{
 if(f.id==='upload-form'){let files=$('#files').files;let data=new FormData();for(const file of files)data.append('files',file);let result=await api('/documents',{method:'POST',body:data});await refreshDocs();render();let messages=result.documents.map(d=>`${d.filename}: ${d.status==='ready'?'ready'+(d.warning?' — '+d.warning:''):d.error}`);flash(messages.join(' · '),result.documents.every(d=>d.status==='ready'))}
-if(f.id==='chat-form'){let question=$('#question').value.trim(),style=state.chatStyle;if(!question)throw Error('Please enter a question.');state.messages.push({role:'user',text:question});render();let log=$('#chat-log');log.insertAdjacentHTML('beforeend','<div class="bubble" id="loading-message"><div class="who">✦ STUDY ASSISTANT</div>Reading your notes and thinking... (hard questions can take up to a minute)</div>');log.scrollTop=log.scrollHeight;try{let history=state.messages.slice(0,-1).filter(m=>!m.error).slice(-12).map(m=>({role:m.role,text:m.text}));let data=await post('/ask',{question,history,document_ids:ids(),style});state.messages.push({role:'assistant',text:data.answer,sources:data.sources});render()}catch(err){state.messages.push({role:'assistant',error:true,text:'Sorry, I couldn’t answer that. '+err.message});render()}}
 if(f.id==='quiz-form'){let data=await post('/quizzes',{topic:$('#quiz-topic').value.trim(),difficulty:$('#difficulty').value,count:Number($('#count').value),document_ids:ids()});state.quiz=data;state.answers={};state.feedback=null;render()}
 if(f.id==='answers-form'){let answers={};for(const q of state.quiz.questions){let v=f.querySelector(`input[name="q-${CSS.escape(q.id)}"]:checked`);if(!v)throw Error('Please answer every question.');answers[q.id]=v.value}state.answers=answers;state.feedback=await post('/quizzes/'+encodeURIComponent(state.quiz.id)+'/attempts',{answers});await refreshResults();render()}
 if(f.id==='paper-form'){let total=Number($('#marks').value);if(sections.reduce((a,s)=>a+Number(s.count)*Number(s.marks_per_question),0)!==total)throw Error('Section marks must add up to the total marks.');let topics=$('#paper-topics').value.split(',').map(x=>x.trim()).filter(Boolean);state.paper=await post('/papers',{exam_type:$('#exam').value,document_ids:ids(),topics,duration_minutes:Number($('#duration').value),total_marks:total,sections});render();$('#print-paper')?.scrollIntoView({behavior:'smooth',block:'center'})}

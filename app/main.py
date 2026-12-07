@@ -1,11 +1,17 @@
+import asyncio
+import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
+from pathlib import Path
+
+import httpx
+from anyio import CancelScope
 from fastapi import FastAPI, File, UploadFile, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
-from pathlib import Path
-from . import documents, generation, scoring, storage
+from . import chat_context, documents, generation, llm, scoring, storage
 from .config import settings
 from .llm import ProviderError
 from .schemas import Ask, QuizRequest, Answers, PaperRequest, FollowUp
@@ -14,7 +20,14 @@ logging.basicConfig(level=logging.INFO)
 log=logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app):
-    storage.init(); yield
+    storage.init()
+    llm.sync_client()
+    try:
+        async with httpx.AsyncClient(limits=llm.LIMITS) as client:
+            app.state.gemini_client = client
+            yield
+    finally:
+        llm.close()
 app=FastAPI(title='RAG-SLCM API',version='1.0.0',lifespan=lifespan)
 
 def error(status, code, message, details=None):
@@ -42,7 +55,8 @@ async def upload(files: list[UploadFile]=File(...)):
     for file in files:
         try:
             data=await file.read(settings()['max_upload_bytes']+1)
-            results.append(documents.ingest(file.filename,data))
+            result = await run_in_threadpool(documents.ingest, file.filename, data)
+            results.append(result)
         except ValueError as e: results.append({'filename':file.filename,'status':'error','error':str(e)})
         except Exception:
             log.exception('Ingestion failed'); results.append({'filename':file.filename,'status':'error','error':'Document processing failed'})
@@ -55,9 +69,60 @@ def list_documents():
 def delete_document(document_id: str):
     with storage.connect() as db:
         if not db.execute('DELETE FROM documents WHERE id=?',(document_id,)).rowcount: raise LookupError('Document not found')
+    chat_context.invalidate()
     return {'deleted':document_id}
 @app.post('/ask')
 def ask(req: Ask): return generation.answer(req)
+
+
+def _event(kind, payload):
+    return f'event: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n'
+
+
+class ChatStreamResponse(StreamingResponse):
+    media_type = 'text/event-stream'
+
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            with CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+@app.post('/ask/stream', response_class=ChatStreamResponse)
+async def ask_stream(req: Ask, request: Request):
+    async def events():
+        yield ': connected\n\n'
+        async with aclosing(generation.stream_answer(req, request.app.state.gemini_client)) as answers:
+            pending = asyncio.create_task(anext(answers))
+            try:
+                while True:
+                    ready, _ = await asyncio.wait((pending,), timeout=15)
+                    if not ready:
+                        yield ': keep-alive\n\n'
+                        continue
+                    kind, payload = pending.result()
+                    yield _event(kind, payload)
+                    if kind == 'done':
+                        break
+                    pending = asyncio.create_task(anext(answers))
+            except StopAsyncIteration:
+                return
+            except (ValueError, LookupError, ProviderError, generation.GenerationError) as exc:
+                yield _event('error', {'message': str(exc)})
+            except Exception:
+                log.exception('Chat stream failed')
+                yield _event('error', {'message': 'An unexpected error occurred'})
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    with CancelScope(shield=True), suppress(asyncio.CancelledError):
+                        await pending
+
+    return ChatStreamResponse(events(),
+                             headers={'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no'})
+
 @app.post('/quizzes',status_code=201)
 def quiz(req: QuizRequest): return generation.quiz(req)
 @app.post('/quizzes/follow-up',status_code=201)

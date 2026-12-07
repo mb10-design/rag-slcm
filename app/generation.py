@@ -1,13 +1,19 @@
-import json, re, uuid
+import json, logging, re, uuid
+from contextlib import aclosing
+from dataclasses import dataclass
+from time import perf_counter
+from starlette.concurrency import run_in_threadpool
 from collections import Counter
 from pydantic import ValidationError
-from . import context, llm
+from . import chat_context, llm
 from .config import settings
 from .retrieval import retrieve
 from .schemas import MCQ, PaperQuestion
 from .storage import connect
 
 class GenerationError(Exception): pass
+
+log = logging.getLogger(__name__)
 
 def sources_for(query, ids):
     sources = retrieve(query, ids)
@@ -65,13 +71,16 @@ def _doc_block(docs, selection, native):
     parts = []
     for i, d in enumerate(docs, 1):
         pages = sorted(selection.get(d['id'], ()))
-        partial = len(pages) < len(d['pages'])
-        head = f'Document D{i}: "{d["filename"]}" ({len(d["pages"])} pages)'
+        if not pages:
+            continue
+        total_pages = d.get('page_count', len(d['pages']))
+        partial = len(pages) < total_pages
+        head = f'Document D{i}: "{d["filename"]}" ({total_pages} pages)'
         if native: parts.append(head + ('' if not partial else ' - only some pages are relevant'))
         else:
             body = '\n\n'.join(f'[Page {n}]\n{d["pages"][n]}' for n in pages)
-            note = ' excerpt="only the most relevant pages of a large document are shown"' if partial else ''
-            parts.append(f'<document id="D{i}" name="{d["filename"]}" total_pages="{len(d["pages"])}"{note}>\n{body}\n</document>')
+            note = ' excerpt="selected pages or excerpts"' if partial else ''
+            parts.append(f'<document id="D{i}" name="{d["filename"]}" total_pages="{total_pages}"{note}>\n{body}\n</document>')
     return '\n\n'.join(parts)
 
 def _turns(intro, history, question):
@@ -98,7 +107,7 @@ def _finish(text, docs, selection):
             for a, b in re.findall(r'(\d+)(?:\s*[-\u2013]\s*(\d+))?', pm.group(1)):
                 a = int(a); rng = range(a, int(b) + 1) if b and int(b) - a < 30 else [a]
                 nums.extend(rng)
-            nums = [n for n in nums if n in doc['pages']]
+            nums = [n for n in nums if n in selection.get(doc['id'], ())]
             if not nums: return m.group(0)
             for n in nums:
                 if (doc['id'], n) not in seen and len(sources) < 10:
@@ -109,25 +118,136 @@ def _finish(text, docs, selection):
         return '[' + '; '.join(out) + ']'
     return CITE.sub(rewrite, text), sources
 
-def chat(req):
-    c = settings(); docs = context.load_documents(req.document_ids)
-    history = [{'role': m.role, 'text': m.text} for m in req.history[-c['chat_history_messages']:] if m.text.strip()]
-    while history and history[0]['role'] != 'user': history.pop(0)
+COMPLEX = re.compile(r'\b(?:prove|proof|deriv(?:e|ation)|multi-step|integral|differentiate|debug|compare and contrast|step by step|work(?:ed)? solutions?)\b', re.I)
+MEDIUM = re.compile(r'\b(?:solve|calculate|compute|explain|compare|contrast|why|how|analy[sz]e|evaluate|design|equations?)\b', re.I)
+
+
+def complexity_for(req, material, anchors):
+    question = req.question
+    if (material.mode == 'full' or req.full_document or COMPLEX.search(question)
+            or len(question.split()) > 75 or question.count('?') >= 3):
+        return 'complex'
+    if (material.pdfs or MEDIUM.search(question) or len(question.split()) > 18
+            or req.style != 'simple' or (anchors and MEDIUM.search(anchors))):
+        return 'medium'
+    return 'simple'
+
+
+@dataclass
+class ChatPlan:
+    system: str
+    turns: list
+    fallback_turns: list | None
+    material: chat_context.Material
+    complexity: str
+    context_ms: float
+
+
+def prepare_chat(req):
+    started = perf_counter()
+    history, anchors = chat_context.compact_history(req.question, req.history, settings()['chat_history_messages'])
+    material = chat_context.prepare(req.question, req.document_ids, anchors, req.full_document)
+    if material.selection:
+        excerpts = _doc_block(material.docs, material.selection, False)
+        intro = "The student's study material (blank page text requires the native attachment):\n\n" + excerpts
+    else:
+        intro = '(No matching study excerpts are available. Answer from general knowledge where appropriate.)'
+    fallback_turns = None
+    if material.pdfs:
+        pdf_intro = ('Use each PDF attachment for its listed original pages, including figures, tables and equations. '
+                     'Use the extracted text for any other supplied pages.\n\n')
+        # PDF attachments already contain text. Avoid sending the same page twice.
+        attached = {f['doc_id']: set(f['pages']) or material.selection.get(f['doc_id'], set()) for f in material.pdfs}
+        text_selection = {doc_id: pages - attached.get(doc_id, set()) for doc_id, pages in material.selection.items()}
+        turns = _turns(pdf_intro + _doc_block(material.docs, text_selection, False), history, req.question)
+        if any(text.strip() for d in material.docs for text in d['pages'].values()):
+            fallback_turns = _turns(intro, history, req.question)
+    else:
+        turns = _turns(intro, history, req.question)
     system = SYSTEM_PROMPT.format(style=STYLES[req.style])
-    if not docs:
-        intro = '(No study documents are attached. Answer from general knowledge.)'; mode = 'general'; selection = {}
-        text = llm.chat_complete(system, _turns(intro, history, req.question))
-        return {'answer': text, 'sources': [], 'insufficient_material': False, 'mode': mode}
-    mode, selection = context.build_context(docs, req.question, history)
-    pdfs = context.native_pdfs(docs, mode)
-    text = None
-    if pdfs:
-        try: text = llm.chat_complete(system, _turns('The student\'s documents are attached as PDFs above (read the text, tables, equations and figures).', history, req.question), pdfs); mode = 'pdf'
-        except llm.ProviderError: text = None  # fall back to extracted text below
-    if text is None:
-        text = llm.chat_complete(system, _turns('The student\'s documents:\n\n' + _doc_block(docs, selection, False), history, req.question))
-    text, sources = _finish(text, docs, selection)
-    return {'answer': text, 'sources': sources, 'insufficient_material': False, 'mode': mode}
+    return ChatPlan(system, turns, fallback_turns, material, complexity_for(req, material, anchors),
+                    max(0, (perf_counter() - started) * 1000 - material.retrieval_ms))
+
+
+def _chat_result(text, plan, native):
+    material = plan.material
+    selection = material.selection
+    attachments = {f['doc_id']: set(f['pages']) or selection.get(f['doc_id'], set())
+                   for f in material.pdfs} if native else {}
+    selection = {d['id']: {p for p in selection.get(d['id'], ())
+                           if d['pages'][p].strip() or p in attachments.get(d['id'], ())}
+                 for d in material.docs}
+    text, sources = _finish(text.strip(), material.docs, selection)
+    return {'answer': text, 'sources': sources, 'insufficient_material': False,
+            'mode': ('pdf' if material.mode == 'full' else 'pdf-pages') if native else material.mode}
+
+
+def _log_chat(plan, started, first, attempts, outcome, streaming):
+    log.info('chat_latency mode=%s streaming=%s complexity=%s attempts=%d outcome=%s '
+             'retrieval_ms=%.2f context_ms=%.2f gemini_ttft_ms=%s generation_ms=%.2f',
+             plan.material.mode, streaming, plan.complexity, attempts, outcome,
+             plan.material.retrieval_ms, plan.context_ms,
+             f'{(first - started) * 1000:.2f}' if first else 'unavailable',
+             (perf_counter() - started) * 1000)
+
+
+def chat(req):
+    plan = prepare_chat(req)
+    pdfs = plan.material.pdfs
+    started = perf_counter()
+    attempts, outcome = 1, 'error'
+    try:
+        try:
+            text = llm.chat_complete(plan.system, plan.turns, pdfs or None, complexity=plan.complexity)
+        except llm.ProviderError as exc:
+            if not (pdfs and plan.fallback_turns and exc.rejects_attachment):
+                raise
+            attempts += 1
+            pdfs = []
+            text = llm.chat_complete(plan.system, plan.fallback_turns, complexity=plan.complexity)
+        result = _chat_result(text, plan, bool(pdfs))
+        outcome = 'success'
+        return result
+    finally:
+        _log_chat(plan, started, None, attempts, outcome, False)
+
+
+async def stream_answer(req, client):
+    if settings()['llm_provider'] != 'gemini':
+        result = await run_in_threadpool(answer, req)
+        yield 'delta', {'text': result['answer']}
+        yield 'done', result
+        return
+
+    plan = await run_in_threadpool(prepare_chat, req)
+    pdfs, turns = plan.material.pdfs, plan.turns
+    started = perf_counter()
+    first, attempts, outcome = None, 0, 'disconnected'
+    chunks = []
+    try:
+        while True:
+            attempts += 1
+            try:
+                async with aclosing(llm.chat_stream(client, plan.system, turns, pdfs, plan.complexity)) as stream:
+                    async for text in stream:
+                        if first is None:
+                            if not text.strip():
+                                continue
+                            first = perf_counter()
+                        chunks.append(text)
+                        yield 'delta', {'text': text}
+                break
+            except llm.ProviderError as exc:
+                if not (first is None and pdfs and plan.fallback_turns and exc.rejects_attachment):
+                    outcome = 'error'
+                    raise
+                turns, pdfs = plan.fallback_turns, []
+        result = _chat_result(''.join(chunks), plan, bool(pdfs))
+        outcome = 'success'
+        yield 'done', result
+    finally:
+        _log_chat(plan, started, first, attempts, outcome, True)
+
 
 def answer(req):
     return answer_from_passages(req) if settings()['llm_provider'] == 'mock' else chat(req)

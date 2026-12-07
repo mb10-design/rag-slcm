@@ -34,7 +34,7 @@ def fake_post(calls, replies):
 
 def test_whole_pdf_sent_natively_and_solved(client, monkeypatch):
     d = upload(client); calls = []
-    monkeypatch.setattr(llm.httpx, 'post', fake_post(calls, [gemini_reply('**Q1.** $2x+3=7 \\Rightarrow x=2$ [D1 p.1]')]))
+    monkeypatch.setattr(llm, 'post', fake_post(calls, [gemini_reply('**Q1.** $2x+3=7 \\Rightarrow x=2$ [D1 p.1]')]))
     r = client.post('/ask', json={'question': 'solve the questions in the pdf', 'document_ids': [d['id']]}).json()
     url, headers, body = calls[0]
     assert url == 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
@@ -47,9 +47,9 @@ def test_whole_pdf_sent_natively_and_solved(client, monkeypatch):
 
 def test_falls_back_to_extracted_text_with_history(client, monkeypatch):
     d = upload(client); calls = []
-    monkeypatch.setattr(llm.httpx, 'post', fake_post(calls, [400, gemini_reply('x = 2 [D1 p.1]')]))
+    monkeypatch.setattr(llm, 'post', fake_post(calls, [400, gemini_reply('x = 2 [D1 p.1]')]))
     history = [{'role': 'user', 'text': 'hi'}, {'role': 'assistant', 'text': 'hello'}]
-    r = client.post('/ask', json={'question': 'now solve exercise 1', 'history': history, 'document_ids': [d['id']]}).json()
+    r = client.post('/ask', json={'question': 'now solve exercise 1', 'full_document': True, 'history': history, 'document_ids': [d['id']]}).json()
     assert r['mode'] == 'full' and r['sources'][0]['page'] == 1
     contents = calls[1][2]['contents']
     assert [c['role'] for c in contents] == ['user', 'model', 'user']
@@ -57,13 +57,13 @@ def test_falls_back_to_extracted_text_with_history(client, monkeypatch):
     assert contents[2]['parts'][0]['text'] == 'now solve exercise 1'
 
 def test_general_chat_without_documents(client, monkeypatch):
-    calls = []; monkeypatch.setattr(llm.httpx, 'post', fake_post(calls, [gemini_reply('Paris')]))
+    calls = []; monkeypatch.setattr(llm, 'post', fake_post(calls, [gemini_reply('Paris')]))
     r = client.post('/ask', json={'question': 'capital of France?'}).json()
     assert r['answer'] == 'Paris' and r['mode'] == 'general' and r['sources'] == [] and not r['insufficient_material']
 
 def test_explanation_style_switches_on_followups(client, monkeypatch):
     calls = []
-    monkeypatch.setattr(llm.httpx, 'post', fake_post(calls, [gemini_reply('Example reply')]))
+    monkeypatch.setattr(llm, 'post', fake_post(calls, [gemini_reply('Example reply')]))
     document = upload(client)
     history = [
         {'role': 'user', 'text': 'Solve the exercise.'},
@@ -93,7 +93,7 @@ def test_explanation_style_switches_on_followups(client, monkeypatch):
 def test_large_documents_use_relevant_pages(client, monkeypatch):
     d = upload(client); calls = []
     monkeypatch.setenv('CHAT_CONTEXT_CHARS', '60'); monkeypatch.setenv('CHAT_MAX_PAGES', '1')
-    monkeypatch.setattr(llm.httpx, 'post', fake_post(calls, [gemini_reply('Cells split [D1 p.2]')]))
+    monkeypatch.setattr(llm, 'post', fake_post(calls, [gemini_reply('Cells split [D1 p.2]')]))
     r = client.post('/ask', json={'question': 'how does mitosis divide a cell?', 'document_ids': [d['id']]}).json()
     text = calls[0][2]['contents'][0]['parts'][0]['text']
     assert r['mode'] == 'pages' and '[Page 2]' in text and '[Page 1]' not in text
@@ -101,6 +101,6 @@ def test_large_documents_use_relevant_pages(client, monkeypatch):
     assert '[Page 1]' in calls[1][2]['contents'][0]['parts'][0]['text']
 
 def test_provider_errors_are_explained(client, monkeypatch):
-    monkeypatch.setattr(llm.httpx, 'post', fake_post([], [429]))
+    monkeypatch.setattr(llm, 'post', fake_post([], [429]))
     r = client.post('/ask', json={'question': 'hello'})
     assert r.status_code == 502 and 'HTTP 429' in r.json()['error']['message'] and 'test-key' not in r.text
