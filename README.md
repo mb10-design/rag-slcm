@@ -113,6 +113,21 @@ The student frontend is served by FastAPI at the root URL. Activate the virtual 
 Paper marks accept decimals. Use Add subpart and + Subpart to build a recursive marks tree; child marks must sum to the parent. Each section repeats the same question template, so use separate sections for distinct templates. Reference paper upload accepts PNG, JPEG, WebP or PDF (8 MB maximum) with Gemini configured. Extract the pattern, review/edit the resulting settings, then generate using your selected study material or topics. Optional-choice rules are simplified to a required set; review the warning. The reference is not stored as study material.
 
 ## Hybrid deployment
-Set `LLM_PROVIDER=hybrid`, `GROQ_API_KEY`, `GROQ_MODEL`, `GEMINI_API_KEY`, and `GEMINI_MODEL` in `.env` locally or Render Environment. Use exact model IDs available in your accounts. Text requests prefer Groq and fall back to Gemini on 429, transient 5xx or transport errors. Visual attachments use Gemini only. Streaming fallback occurs only before any text is emitted. Existing single-provider modes remain available. Existing document index and retrieval caches are retained; generated assessments are not cached because students expect new questions.
+
+Set these variables in your local `.env` or in the Render service’s **Environment** tab. Use API keys from your provider accounts and enter them directly in Render.
+
+| Variable | Value |
+| --- | --- |
+| `LLM_PROVIDER` | `hybrid` |
+| `GROQ_API_KEY` | Your Groq API key |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` |
+| `GEMINI_API_KEY` | Your Gemini API key |
+| `GEMINI_MODEL` | `gemini-2.5-flash` |
+
+Use model IDs available to your accounts. If `GEMINI_API_KEY` or `GEMINI_MODEL` is absent, the app reads the corresponding `LLM_API_KEY` or `LLM_MODEL` value when set.
+
+To update NotesEra on Render, open the existing `rag-slcm` service linked to GitHub’s `main` branch. Keep its `DATA_DIR` and `EMBEDDING_PROVIDER` settings when switching AI providers. Save the environment changes with **Save only**, then choose **Manual Deploy → Deploy latest commit**. Check that the deploy is **Live**, then reopen [NotesEra](https://rag-slcm.onrender.com/) at the same URL.
+
+Text requests prefer Groq and fall back to Gemini on 429, transient 5xx or transport errors. Visual attachments use Gemini only. Streaming fallback occurs only before any text is emitted. Existing single-provider modes remain available. Existing document index and retrieval caches are retained; generated assessments are not cached because students expect new questions.
 
 Hybrid mode defaults to 6 generation requests/minute per client IP and 20 globally per process. These are configurable via `APP_REQUESTS_PER_MINUTE` and `APP_GLOBAL_REQUESTS_PER_MINUTE` (0 disables that limit). These are application requests, not provider calls; retries may consume additional quota. IP limits are not authentication, can group users behind proxies, and reset on restart. Use authentication, per-user document isolation, shared rate limiting and persistent storage before a multi-user public rollout. Existing storage is shared across users. No provider quota or uptime is guaranteed.
