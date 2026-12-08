@@ -74,7 +74,7 @@ Gemini chat uses Google's native `streamGenerateContent` API. The synchronous ch
 LLM_PROVIDER=gemini
 LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 LLM_MODEL=gemini-2.5-flash
-LLM_API_KEY=<your Gemini API key>
+LLM_API_KEY=<Gemini API key>
 EMBEDDING_PROVIDER=sentence-transformers
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 ```
@@ -119,9 +119,9 @@ Set these variables in your local `.env` or in the Render service’s **Environm
 | Variable | Value |
 | --- | --- |
 | `LLM_PROVIDER` | `hybrid` |
-| `GROQ_API_KEY` | Your Groq API key |
+| `GROQ_API_KEY` | Groq API key |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` |
-| `GEMINI_API_KEY` | Your Gemini API key |
+| `GEMINI_API_KEY` | Gemini API key |
 | `GEMINI_MODEL` | `gemini-2.5-flash` |
 
 Use model IDs available to your accounts. If `GEMINI_API_KEY` or `GEMINI_MODEL` is absent, the app reads the corresponding `LLM_API_KEY` or `LLM_MODEL` value when set.
