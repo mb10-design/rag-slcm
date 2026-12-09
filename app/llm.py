@@ -1,8 +1,15 @@
-import base64, json
+import asyncio, base64, json, logging, random, time
 import httpx
 from functools import lru_cache
 from starlette.concurrency import run_in_threadpool
 from .config import settings
+
+log = logging.getLogger(__name__)
+
+
+class Notice(str):
+    """Progress text yielded between answer chunks; never part of the answer."""
+
 
 class ProviderError(Exception):
     def __init__(self, message, status=None, retry_after=None):
@@ -265,32 +272,81 @@ def _complete(system, turns, pdfs=None, json_mode=False, temperature=None, compl
     except (ValueError, KeyError, IndexError, TypeError) as e: raise ProviderError('LLM returned an unreadable response') from e
 
 
-def routes(pdfs=None):
+def routes(pdfs=None, only=None):
     c = settings()
-    if c['llm_provider'] != 'hybrid': return [c]
-    gemini = dict(c, llm_provider='gemini', llm_api_key=c['gemini_key'], llm_model=c['gemini_model'], llm_base_url='https://generativelanguage.googleapis.com/v1beta')
-    groq = dict(c, llm_provider='openai', llm_api_key=c['groq_key'], llm_model=c['groq_model'], llm_base_url='https://api.groq.com/openai/v1')
-    available = [x for x in ([gemini] if pdfs else [groq, gemini]) if x['llm_api_key']]
+    if c['llm_provider'] != 'hybrid': return [dict(c, name=c['llm_provider'])]
+    gemini = dict(c, name='gemini', llm_provider='gemini', llm_api_key=c['gemini_key'], llm_model=c['gemini_model'], llm_base_url='https://generativelanguage.googleapis.com/v1beta')
+    groq = dict(c, name='groq', llm_provider='openai', llm_api_key=c['groq_key'], llm_model=c['groq_model'], llm_base_url='https://api.groq.com/openai/v1')
+    lite = dict(gemini, name='gemini-lite', llm_model=c.get('gemini_fallback_model') or 'gemini-2.5-flash-lite')
+    available = [x for x in ([gemini, lite] if pdfs else [groq, gemini]) if x['llm_api_key'] and only in (None, x['name'])]
     if not available: raise ProviderError('Configure GEMINI_API_KEY for visual tasks or GROQ_API_KEY for text tasks.')
-    return available
+    healthy = [x for x in available if _breaker.get(x['name'], (0, 0))[1] <= time.monotonic()]
+    return healthy or available  # never leave zero routes: if all are tripped, try them anyway
+
+
+# Circuit breaker: after 3 consecutive transient failures skip a provider for 45s.
+_breaker = {}  # name -> (consecutive_failures, open_until)
+
+
+def _record(name, ok):
+    n = 0 if ok else _breaker.get(name, (0, 0))[0] + 1
+    _breaker[name] = (n, time.monotonic() + 45 if n >= 3 else 0)
 
 
 def transient(exc):
     return exc.status in (429, 500, 502, 503, 504) or isinstance(exc.__cause__, httpx.TransportError)
 
 
+def _backoff(exc):
+    """Seconds to wait before the one retry: the provider's Retry-After when short, else 2s."""
+    try: base = min(max(float(exc.retry_after), 1), 6) if exc.retry_after else 2
+    except (TypeError, ValueError): base = 2
+    return base + random.uniform(0, 1)  # jitter so retries from many users don't synchronize
+
+
 def chat_complete(system, turns, pdfs=None, json_mode=False, temperature=None, complexity=None):
-    candidates = routes(pdfs)
-    for i, c in enumerate(candidates):
-        try: return _complete(system, turns, pdfs, json_mode, temperature, complexity, c)
+    for attempt in (0, 1):  # every provider is tried; if all fail transiently (429/5xx/network) wait briefly and try once more
+        candidates = routes(pdfs)
+        for i, c in enumerate(candidates):
+            try:
+                out = _complete(system, turns, pdfs, json_mode, temperature, complexity, c)
+                _record(c['name'], True)
+                return out
+            except ProviderError as exc:
+                if not transient(exc): raise
+                _record(c['name'], False)
+                if i == len(candidates)-1:
+                    if attempt: raise
+                    time.sleep(_backoff(exc))
+
+
+async def chat_stream(client, system, turns, pdfs=None, complexity=None, *, only=None, retry=True):
+    """Stream answer text. Yields Notice items for progress. One bounded retry, only before any text."""
+    for attempt in (0, 1):
+        emitted = False
+        try:
+            async for text in _stream_pass(client, system, turns, pdfs, complexity, only, attempt):
+                emitted = True; yield text
+            return
         except ProviderError as exc:
-            if i == len(candidates)-1 or not transient(exc): raise
+            if emitted or attempt or not retry or not transient(exc): raise
+            yield Notice('The assistant is busy. Trying again…')
+            await asyncio.sleep(_backoff(exc))
 
 
-async def chat_stream(client, system, turns, pdfs=None, complexity=None):
-    candidates = routes(pdfs)
+def _log_attempt(c, attempt, outcome, started, exc=None):
+    # Never log keys, prompts or document text: only provider, model, status and timing.
+    log.info('provider_attempt provider=%s model=%s attempt=%d outcome=%s status=%s elapsed_ms=%.0f%s',
+             c.get('name', c['llm_provider']), c['llm_model'], attempt + 1, outcome,
+             getattr(exc, 'status', None), (time.monotonic() - started) * 1000,
+             f' error={type(exc.__cause__ or exc).__name__}' if exc else '')
+
+
+async def _stream_pass(client, system, turns, pdfs=None, complexity=None, only=None, attempt=0):
+    candidates = routes(pdfs, only)
     for i, c in enumerate(candidates):
         emitted = False
+        started = time.monotonic()
         try:
             if c['llm_provider'] == 'gemini':
                 from contextlib import aclosing
@@ -315,12 +371,20 @@ async def chat_stream(client, system, turns, pdfs=None, complexity=None):
                             yield text
                     if not emitted or finish not in ('stop','length'): raise ProviderError('Incomplete provider stream')
                     if finish == 'length': yield TRUNCATED
+            _log_attempt(c, attempt, 'success', started)
+            _record(c['name'], True)
             return
         except httpx.HTTPError as e:
             exc = ProviderError('LLM request failed: '+_http_reason(e), getattr(getattr(e,'response',None),'status_code',None))
+            exc.__cause__ = e
+            _log_attempt(c, attempt, 'failed_after_text' if emitted else 'failed', started, exc)
+            if not emitted and (exc.status in (429,500,502,503,504) or isinstance(e,httpx.TransportError)): _record(c['name'], False)
             if emitted or i == len(candidates)-1 or not (exc.status in (429,500,502,503,504) or isinstance(e,httpx.TransportError)): raise exc from e
         except ProviderError as exc:
+            _log_attempt(c, attempt, 'failed_after_text' if emitted else 'failed', started, exc)
+            if not emitted and transient(exc): _record(c['name'], False)
             if emitted or i == len(candidates)-1 or not transient(exc): raise
+
 
 def mock(task, payload, sources):
     s = sources[0]; topic = payload.get('topic') or (payload.get('topics') or ['General'])[0]

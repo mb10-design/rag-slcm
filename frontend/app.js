@@ -17,7 +17,12 @@ function savedChatStyle() {
 const state={chatStyle:savedChatStyle(),docs:[],selected:new Set(),messages:[],chatPending:false,quiz:null,answers:{},feedback:null,paper:null,attempts:[],topics:[],weak:[],provider:null};
 const $=s=>document.querySelector(s), view=$('#view'), notice=$('#notice');
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const api=async(path,opts={})=>{let r;try{r=await fetch(path,opts)}catch{throw Error('Could not reach the backend. Check that the server is running.')}let data;try{data=await r.json()}catch{throw Error('The server returned an unreadable response.')}if(!r.ok)throw Error(data.error?.message+(data.error?.details?.length?': '+data.error.details.map(x=>x.message).join('; '):'')||'Request failed');return data};
+const GATEWAY=[502,503,504];
+// Render's free plan sleeps when idle: wait for /health, then let the caller retry once.
+const wake=async()=>{flash('Waking up the server (free hosting) - this can take up to a minute...',true);for(let i=0;i<30;i++){try{if((await fetch('/health',{cache:'no-store'})).ok){clear();return true}}catch{}await new Promise(r=>setTimeout(r,3000))}return false};
+const fetchRetry=async(path,opts)=>{for(let attempt=0;;attempt++){let r;try{r=await fetch(path,opts)}catch{if(attempt||!await wake())throw Error('Could not reach the server. Please try again in a minute.');continue}
+  if(GATEWAY.includes(r.status)&&!(r.headers.get('content-type')||'').includes('json')){if(attempt||!await wake())throw Error('The server is still starting up (HTTP '+r.status+'). Please try again in a minute.');continue}return r}};
+const api=async(path,opts={})=>{let r=await fetchRetry(path,opts);let data;try{data=await r.json()}catch{throw Error('The server returned an unreadable response (HTTP '+r.status+').')}if(!r.ok){let m=data.error?.message||'Request failed';if(r.status===429)m='Too many requests right now - please wait a few seconds and try again. '+(data.error?.code==='app_rate_limit'?'':'('+m+')');throw Error(m+(data.error?.details?.length?': '+data.error.details.map(x=>x.message).join('; '):''))}return data};
 const post=(path,data)=>api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
 const flash=(msg,ok=false)=>{notice.innerHTML=`<div class="${ok?'notice':'error'}" role="${ok?'status':'alert'}">${esc(msg)}</div>`};
 const clear=()=>notice.innerHTML='';
@@ -57,7 +62,7 @@ function chat() {
   const messages = state.messages.map((message, index) => `
     <div class="bubble ${message.role === 'user' ? 'user' : ''}">
       <div class="who">${message.role === 'user' ? 'YOU' : '✦ STUDY ASSISTANT'}</div>
-      ${message.role === 'user' ? `<div class="message-text">${esc(message.text)}</div>` : `<div class="md" data-chat-message="${index}">${md(message.text || (message.pending ? "Reading your notes and thinking…" : ""))}</div>${message.error ? `<div class="hint" role="status">${esc(message.error)}</div>` : ""}`}
+      ${message.role === 'user' ? `<div class="message-text">${esc(message.text)}</div>` : `<div class="md" data-chat-message="${index}">${md(message.text || (message.pending ? (message.status || "Reading your notes and thinking…") : ""))}</div>${message.pending && message.text && message.status ? `<div class="hint" role="status">${esc(message.status)}</div>` : ""}${message.error ? `<div class="hint" role="status">${esc(message.error)}${message.retryable ? ` <button type="button" class="btn light small" data-chat-retry="${index}" aria-label="Retry answer"${state.chatPending ? " disabled aria-busy=\"true\"" : ""}>${state.chatPending ? "Retrying…" : "Retry"}</button>` : ""}</div>` : ""}`}
       ${sources(message.sources)}
     </div>
   `).join('');
@@ -279,14 +284,28 @@ async function submitChat() {
   const question = $('#question').value.trim();
   if (!question) throw Error('Please enter a question.');
   const history = state.messages
-    .filter(message => !message.error)
+    .filter(message => !message.error && !message.pending)
     .slice(-12)
     .map(({role, text}) => ({role, text: text.length <= 20000 ? text : text.slice(0, 14000) + '\n[…]\n' + text.slice(-5990)}));
   const payload = {question, history, document_ids: ids(), style: state.chatStyle};
-  const reply = {role: 'assistant', text: '', pending: true};
-  state.chatPending = true;
+  const reply = {role: 'assistant', text: '', pending: true, payload};
   state.messages.push({role: 'user', text: question}, reply);
-  const index = state.messages.length - 1;
+  await runChat(reply);
+}
+
+// Retry re-sends the stored payload (same question, history, documents, style) and
+// replaces the failed reply in place: no new user message, no appended text.
+async function retryChat(index) {
+  const reply = state.messages[index];
+  if (state.chatPending || !reply?.payload || !reply.retryable) return;
+  Object.assign(reply, {text: '', sources: undefined, error: undefined, retryable: false, status: 'Retrying with your original settings…', pending: true});
+  await runChat(reply);
+}
+
+async function runChat(reply) {
+  const payload = reply.payload;
+  state.chatPending = true;
+  const index = state.messages.indexOf(reply);
   render();
   $('#question')?.focus();
 
@@ -298,25 +317,31 @@ async function submitChat() {
     const log = $('#chat-log');
     if (!node || !log) return;
     const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 80;
-    node.innerHTML = md(reply.text);
+    node.innerHTML = md(reply.text || reply.status || '');
     if (follow) log.scrollTop = log.scrollHeight;
   }
 
   try {
-    const response = await fetch('/ask/stream', {
+    const response = await fetchRetry('/ask/stream', {
       method: 'POST',
       headers: {'Content-Type': 'application/json', 'Accept': 'text/event-stream'},
       body: JSON.stringify(payload),
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
-      throw Error(data.error?.message || 'Could not start the answer.');
+      const err = Error(data.error?.message || 'Could not start the answer.');
+      err.retryable = response.status >= 429;
+      throw err;
     }
     if (!response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) {
       throw Error('The server returned an unreadable response.');
     }
     for await (const {event, data} of readChatEvents(response.body.getReader())) {
-      if (event === 'delta') {
+      if (event === 'status') {
+        reply.status = data.message;
+        if (repaint === undefined) repaint = setTimeout(paint, 0);
+      } else if (event === 'delta') {
+        reply.status = undefined;
         reply.text += data.text;
         if (repaint === undefined) repaint = setTimeout(paint, reply.text === data.text ? 0 : 100);
       } else if (event === 'done') {
@@ -325,15 +350,24 @@ async function submitChat() {
         finished = true;
         break;
       } else if (event === 'error') {
-        throw Error(data.message);
+        const err = Error(data.message);
+        err.retryable = data.retryable !== false;
+        throw err;
       }
     }
-    if (!finished) throw Error('The connection closed before the answer finished.');
+    if (!finished) {
+      const err = Error('The assistant is temporarily unavailable. Try again in a moment.');
+      err.retryable = true;
+      throw err;
+    }
   } catch (err) {
-    reply.error = err.message || 'Could not reach the backend.';
+    reply.error = navigator.onLine === false ? 'You appear to be offline. Check your connection, then retry.'
+      : (err.message || 'The assistant is temporarily unavailable. Try again in a moment.');
+    reply.retryable = err.retryable ?? true;  // network drops and cut streams are retryable
   } finally {
     clearTimeout(repaint);
     reply.pending = false;
+    reply.status = undefined;
     state.chatPending = false;
     if (activePage() === 'chat') {
       const input = $('#question');
@@ -345,6 +379,7 @@ async function submitChat() {
       render();
       $('#question').value = draft;
       if (focused) $('#question').focus();
+      if (reply.error && reply.retryable) [...view.querySelectorAll('[data-chat-retry]')].pop()?.focus();  // move focus to Retry when an error appears
       if (!follow) $('#chat-log').scrollTop = previousScroll;
     }
   }
@@ -395,4 +430,8 @@ view.addEventListener('click',async e=>{let b=e.target.closest('button');if(!b)r
 if(b.dataset.partAdd!==undefined){let list=partList(+b.dataset.owner,b.dataset.partAdd);list.push({marks:0.5,parts:[]});renderSections()}
 if(b.dataset.partRemove!==undefined){let path=b.dataset.partRemove.split('.'),i=+path.pop();partList(+b.dataset.owner,path.join('.')).splice(i,1);renderSections()}
 if(b.id==='extract-pattern'){let file=$('#paper-reference').files[0], status=$('#pattern-status');if(!file){status.textContent='Select a reference file first.';return}let data=new FormData();data.append('file',file);b.disabled=true;status.textContent='Reading reference pattern...';try{let p=await api('/papers/pattern',{method:'POST',body:data});sections=p.sections;$('#marks').value=p.total_marks;$('#duration').value=p.duration_minutes;$('#exam').value=p.exam_type;renderSections();status.textContent=p.warning}catch(err){status.textContent=err.message}finally{b.disabled=false}}
+});
+view.addEventListener('click', e => {
+  const button = e.target.closest('button[data-chat-retry]');
+  if (button) retryChat(Number(button.dataset.chatRetry)).catch(err => flash(err.message));
 });

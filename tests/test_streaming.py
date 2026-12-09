@@ -172,15 +172,16 @@ def test_image_only_scan_has_native_page_citation(client, monkeypatch):
 
 
 @pytest.mark.parametrize('failure,attempts,expected', [
-    (413, 2, 'done'), (429, 1, 'error'), (401, 1, 'error'), (503, 1, 'error'),
+    (413, 2, 'done'), (429, 2, 'done'), (401, 1, 'error'), (503, 2, 'done'),  # 429/503 get one retry after a short wait
 ])
 def test_controlled_attachment_fallback(client, monkeypatch, failure, attempts, expected):
+    from app import llm; monkeypatch.setattr(llm, '_backoff', lambda exc: 0)
     doc_id = upload(client, 'notes.pdf', ['Read all the notes'])
     calls = []
     mock_upstream(monkeypatch, calls, failure, Chunks([message('Read them all.', reason='STOP')]))
     result = events(client.post('/ask/stream', json={'question': 'summarize', 'full_document': True, 'document_ids': [doc_id]}))
     assert result[-1][0] == expected and len(calls) == attempts
-    if attempts == 2:
+    if failure == 413:
         assert '[Page 1]' in calls[1]['contents'][0]['parts'][0]['text']
         assert result[-1][1]['mode'] == 'full'
 

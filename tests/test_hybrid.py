@@ -4,6 +4,7 @@ from app.limits import Limiter
 
 @pytest.fixture
 def hybrid(monkeypatch):
+    monkeypatch.setattr(llm, '_breaker', {})
     monkeypatch.setenv('LLM_PROVIDER','hybrid')
     monkeypatch.setenv('GROQ_API_KEY','groq-test')
     monkeypatch.setenv('GEMINI_API_KEY','gemini-test')
@@ -19,8 +20,13 @@ def test_fallback(hybrid,monkeypatch,status):
     assert llm.chat_complete('system',[])=='ok'
     assert calls==['openai','gemini']
 
-def test_visual_only(hybrid):
-    assert [c['llm_provider'] for c in llm.routes([{'data':b'x'}])]==['gemini']
+def test_visual_only(hybrid, monkeypatch):
+    monkeypatch.setenv('GEMINI_MODEL', 'gemini-2.5-flash')
+    monkeypatch.setenv('GEMINI_FALLBACK_MODEL', 'gemini-2.5-flash-lite')
+    routes = llm.routes([{'data': b'x'}])
+    assert [(route['llm_provider'], route['llm_model']) for route in routes] == [
+        ('gemini', 'gemini-2.5-flash'), ('gemini', 'gemini-2.5-flash-lite'),
+    ]
 
 def test_no_auth_retry(hybrid,monkeypatch):
     calls=[]

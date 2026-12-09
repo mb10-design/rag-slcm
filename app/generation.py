@@ -224,12 +224,17 @@ async def stream_answer(req, client):
     started = perf_counter()
     first, attempts, outcome = None, 0, 'disconnected'
     chunks = []
+    only, retry = None, True
     try:
         while True:
             attempts += 1
             try:
-                async with aclosing(llm.chat_stream(client, plan.system, turns, pdfs, plan.complexity)) as stream:
+                async with aclosing(llm.chat_stream(client, plan.system, turns, pdfs, plan.complexity,
+                                                    only=only, retry=retry)) as stream:
                     async for text in stream:
+                        if isinstance(text, llm.Notice):
+                            yield 'status', {'message': str(text)}
+                            continue
                         if first is None:
                             if not text.strip():
                                 continue
@@ -238,15 +243,36 @@ async def stream_answer(req, client):
                         yield 'delta', {'text': text}
                 break
             except llm.ProviderError as exc:
-                if not (first is None and pdfs and plan.fallback_turns and exc.rejects_attachment):
+                if first is not None or not (pdfs and plan.fallback_turns):
                     outcome = 'error'
                     raise
-                turns, pdfs = plan.fallback_turns, []
+                if exc.rejects_attachment:
+                    turns, pdfs = plan.fallback_turns, []
+                elif llm.transient(exc) and _text_fallback_ok(plan):
+                    log.info('chat_fallback provider=groq reason=transient status=%s', exc.status)
+                    yield 'status', {'message': 'The assistant is busy. Trying again using the text from your notes…'}
+                    turns, pdfs, only, retry = plan.fallback_turns, [], 'groq', False
+                else:
+                    outcome = 'error'
+                    raise
         result = _chat_result(''.join(chunks), plan, bool(pdfs))
         outcome = 'success'
         yield 'done', result
     finally:
         _log_chat(plan, started, first, attempts, outcome, True)
+
+
+def _text_fallback_ok(plan):
+    """Groq may answer only when configured and every attached page has usable extracted text."""
+    c = settings()
+    if c['llm_provider'] != 'hybrid' or not c['groq_key']:
+        return False
+    docs = {d['id']: d for d in plan.material.docs}
+    for f in plan.material.pdfs:
+        pages = set(f['pages']) or plan.material.selection.get(f['doc_id'], set())
+        if not pages or any(not docs[f['doc_id']]['pages'][p].strip() for p in pages):
+            return False  # a scan or figure whose content only the attachment holds
+    return True
 
 
 def answer(req):

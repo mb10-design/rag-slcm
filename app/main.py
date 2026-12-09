@@ -56,8 +56,11 @@ async def value_error(request, exc): return error(400,'invalid_request',str(exc)
 async def missing(request, exc): return error(404,'not_found',str(exc))
 @app.exception_handler(ProviderError)
 async def provider_error(request, exc):
-    status = exc.status if settings()['llm_provider'] == 'hybrid' and exc.status in (429,503) else 502
-    return error(status,'provider_error',str(exc))
+    hybrid = settings()['llm_provider'] == 'hybrid'
+    status = (429 if exc.status == 429 else 503) if hybrid else 502  # 502 is reserved for the hosting proxy
+    response = error(status,'provider_error','The AI service is busy or temporarily unavailable. Please try again in a few seconds. ('+str(exc)+')' if hybrid else str(exc))
+    if hybrid: response.headers['Retry-After'] = '10'
+    return response
 @app.exception_handler(generation.GenerationError)
 async def generation_error(request, exc): return error(502,'invalid_model_response',str(exc))
 @app.exception_handler(Exception)
@@ -92,6 +95,9 @@ def delete_document(document_id: str):
 def ask(req: Ask): return generation.answer(req)
 
 
+UNAVAILABLE = 'The assistant is temporarily unavailable. Try again in a moment.'
+
+
 def _event(kind, payload):
     return f'event: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n'
 
@@ -113,6 +119,7 @@ async def ask_stream(req: Ask, request: Request):
         yield ': connected\n\n'
         async with aclosing(generation.stream_answer(req, request.app.state.gemini_client)) as answers:
             pending = asyncio.create_task(anext(answers))
+            streamed = False
             try:
                 while True:
                     ready, _ = await asyncio.wait((pending,), timeout=15)
@@ -120,17 +127,23 @@ async def ask_stream(req: Ask, request: Request):
                         yield ': keep-alive\n\n'
                         continue
                     kind, payload = pending.result()
+                    streamed = streamed or kind == 'delta'
                     yield _event(kind, payload)
                     if kind == 'done':
                         break
                     pending = asyncio.create_task(anext(answers))
             except StopAsyncIteration:
                 return
-            except (ValueError, LookupError, ProviderError, generation.GenerationError) as exc:
-                yield _event('error', {'message': str(exc)})
+            except (ValueError, LookupError) as exc:
+                yield _event('error', {'message': str(exc), 'retryable': False, 'partial': streamed})
+            except (ProviderError, generation.GenerationError) as exc:
+                # Status codes and provider details stay in the server log only.
+                log.warning('chat_stream_failed type=%s status=%s partial=%s', type(exc).__name__,
+                            getattr(exc, 'status', None), streamed)
+                yield _event('error', {'message': UNAVAILABLE, 'retryable': True, 'partial': streamed})
             except Exception:
                 log.exception('Chat stream failed')
-                yield _event('error', {'message': 'An unexpected error occurred'})
+                yield _event('error', {'message': UNAVAILABLE, 'retryable': True, 'partial': streamed})
             finally:
                 if not pending.done():
                     pending.cancel()
