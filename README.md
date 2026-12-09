@@ -1,10 +1,27 @@
 # NotesEra
 
-NotesEra turns your PDF notes into a study workspace. [Open the live app](https://rag-slcm.onrender.com/).
+NotesEra turns PDF study material into a workspace for chat, quizzes, and exam practice. [Open the live app](https://rag-slcm.onrender.com/).
 
-- Ask questions about your notes and see which pages the answer cites.
-- Create practice quizzes, check your answers, and revisit topics you need to practice.
-- Generate question papers with custom sections, marks, and a separate answer key. You can also use a reference paper to set the format.
+## Features
+
+| Feature | What you can do |
+| --- | --- |
+| PDF library | Upload several PDFs, choose which ones to study from, and remove files you no longer need. |
+| Chat with your notes | Ask follow-up questions in simple, detailed, or exam-oriented style. Answers stream as they are written and can cite the file and original page number. |
+| Study specific pages | Ask about a page, diagram, table, or scan. You can also request a summary of the entire PDF. |
+| Practice quizzes | Pick a topic, difficulty, and question count. Submit your answers to see your score, explanations, and source references. |
+| Targeted revision | Review past attempts and generate follow-up quizzes on topics where you scored below 60%. |
+| Custom question papers | Set the duration, difficulty mix, section marks, question types, and subparts. Print the paper and review the answer key separately. |
+| Reference paper templates | With Gemini configured, upload a sample exam as a PDF or image. Review and edit the extracted structure before generating a new paper from your notes. |
+
+## What makes NotesEra different
+
+- **One set of notes supports the whole study session.** Ask for an explanation, use a quiz to find gaps, then practice those topics or generate an exam-style paper from the same material.
+- **Retrieval changes with the question.** Chat combines keyword ranking with embedding similarity to find relevant text. For visual questions, it can send selected PDF pages to Gemini so the model can see content that text extraction may miss. Citations point back to the original pages.
+- **A sample exam becomes an editable template.** The app extracts the structure of a reference paper. You can adjust the format and generate fresh questions using your selected study material.
+- **Chat can recover during temporary provider outages.** Hybrid mode can switch between eligible models before an answer starts. If it still can’t finish, Retry keeps your question, selected notes, and explanation style.
+
+**Built with** FastAPI, SQLite, PyMuPDF, and plain JavaScript. Groq and Gemini provide live generation in hybrid mode.
 
 ## Run it locally
 
